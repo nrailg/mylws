@@ -13,5 +13,4 @@ node_modules/
 .env.*
 !.env.example
 /mylws.code-workspace
-/outputs/cute/
-/outputs/context_parallel_all_gather/
+outputs/

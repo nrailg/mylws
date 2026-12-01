@@ -11,7 +11,8 @@ from torch.autograd.function import FunctionCtx, once_differentiable
 # TileLang grouped GEMM 示例，版权及 MIT 许可见 LICENSE.tilelang。
 # https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py
 
-_BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 64, 32
+# 固定 BN=128 以保留 PRO 5000 上大分组的吞吐。小分组的 dA 用 BN=64 且 grid.x 沿 M 时更快。
+_BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 128, 32
 
 
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
@@ -26,19 +27,24 @@ def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool):
     padded_starts: T.Tensor((E,), T.int32)
     c = T.empty((M, N), T.bfloat16)
 
-    with T.Kernel(T.ceildiv(M, BM) + E, T.ceildiv(N, BN), threads=128) as (bx, by):
+    # 固定 tile_m 时，相邻 blockIdx.x 读取 a 中的同一组行，计算不同的输出列。
+    # 这些 CTA 在相近时间访问同一地址时，可以复用 L2 中的数据。
+    grid_x = T.ceildiv(N, BN)
+    grid_y = T.ceildiv(M, BM) + E  # 为每个 expert 的 padding 预留一个 M tile。
+    assert grid_y <= 65_535, "grid.y must be <= 65535"
+    with T.Kernel(grid_x, grid_y, threads=128) as (b_x, b_y):
         a_shared = T.alloc_shared((BM, BK), T.bfloat16)
         b_shared = T.alloc_shared((BN, BK) if transpose_b else (BK, BN), T.bfloat16)
         acc = T.alloc_fragment((BM, BN), T.float32)
 
-        padded_row = bx * BM
+        padded_row = b_y * BM
         expert = T.alloc_var(T.int32, init=0)
         for i in range(E):
             expert = T.if_then_else(padded_row >= padded_starts[i], i, expert)
 
         local_row = padded_row - padded_starts[expert]
         row = starts[expert] + local_row
-        col = by * BN
+        col = b_x * BN
         valid_rows = T.min(BM, sizes[expert] - local_row)
 
         T.clear(acc)
@@ -162,9 +168,10 @@ def my_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, *, offs: torch.Tenso
     assert mat_a.is_cuda and mat_a.device == mat_b.device == offs.device
     assert mat_a.dtype == mat_b.dtype == torch.bfloat16
     assert mat_a.ndim == 2 and mat_b.ndim == 3
+    assert mat_b.is_contiguous(), "mat_b must be contiguous"
     assert offs.dtype == torch.int32 and offs.ndim == 1 and offs.is_contiguous()
     k = mat_a.size(1)
     experts, weight_k, n = mat_b.shape
     assert experts == offs.numel() and experts > 0
     assert k == weight_k and min(k, n) > 0
-    return _GroupedMM.apply(mat_a.contiguous(), mat_b.contiguous(), offs)
+    return _GroupedMM.apply(mat_a.contiguous(), mat_b, offs)
