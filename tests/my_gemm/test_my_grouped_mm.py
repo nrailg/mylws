@@ -20,7 +20,7 @@ def _assert_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
         (8, 512, 2048, [2, 2, 6, 8]),
         (0, 32, 64, [0, 0, 0, 0]),
     ],
-    ids=["ragged-tiles", "wide-n-tail", "narrow-projection", "wide-projection", "empty-input"],
+    ids=["ragged-tiles", "partial-n-tile", "narrow-projection", "wide-projection", "empty-input"],
 )
 def test_grouped_linear(tokens: int, in_features: int, out_features: int, ends: list[int]) -> None:
     """用逐 expert 的 FP32 Linear 核对 2D 输入、3D 权重的输出及两侧梯度。"""
@@ -59,10 +59,12 @@ def test_noncontiguous_weight() -> None:
         my_grouped_mm(x, w.mT, offs=offs)
 
 
-def test_many_m_tiles() -> None:
-    """宽 N 布局支持超过 65535 个 M tile。"""
-    tokens = 65_536 * 64
-    x = torch.ones((tokens, 8), device="cuda", dtype=torch.bfloat16)
+def test_grid_y_limit() -> None:
+    """一个 expert 在 grid.y 上额外预留一个 M tile。"""
+    tokens = (65_535 - 1) * 64
+    x = torch.ones((tokens + 1, 8), device="cuda", dtype=torch.bfloat16)
     b = torch.ones((1, 8, 8), device="cuda", dtype=x.dtype)
     offs = torch.tensor([tokens], device="cuda", dtype=torch.int32)
-    assert (my_grouped_mm(x, b, offs=offs) == 8).all()
+    assert (my_grouped_mm(x[:tokens], b, offs=offs) == 8).all()
+    with pytest.raises(RuntimeError, match=r"grid\.y must be <= 65535"):
+        my_grouped_mm(x, b, offs=offs + 1)

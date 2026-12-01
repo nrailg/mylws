@@ -11,14 +11,15 @@ from torch.autograd.function import FunctionCtx, once_differentiable
 # TileLang grouped GEMM 示例，版权及 MIT 许可见 LICENSE.tilelang。
 # https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py
 
-_BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 64, 32
+# 固定 BN=128 以保留 PRO 5000 上大分组的吞吐。小分组的 dA 用 BN=64 且 grid.x 沿 M 时更快。
+_BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 128, 32
 
 
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
-def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool, wide_n: bool):
+def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool):
     M = T.dynamic("M", T.int32)
     E, K, N = T.const("E, K, N")
-    BM, BN, BK = _BLOCK_M, 128 if wide_n else _BLOCK_N, _BLOCK_K
+    BM, BN, BK = _BLOCK_M, _BLOCK_N, _BLOCK_K
     a: T.Tensor((M, K), T.bfloat16)
     b: T.Tensor((E, N, K) if transpose_b else (E, K, N), T.bfloat16)
     sizes: T.Tensor((E,), T.int32)
@@ -26,16 +27,16 @@ def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool, wid
     padded_starts: T.Tensor((E,), T.int32)
     c = T.empty((M, N), T.bfloat16)
 
-    m_tiles = T.ceildiv(M, BM) + E
-    n_tiles = T.ceildiv(N, BN)
-    # N 优先时展平到 grid.x，M tile 数可以超过 grid.y 的 65535 上限。
-    grid_x, grid_y = (m_tiles * n_tiles, 1) if wide_n else (m_tiles, n_tiles)
-    with T.Kernel(grid_x, grid_y, threads=128) as (bx, by):
+    # 固定 tile_m 时，相邻 blockIdx.x 读取 a 中的同一组行，计算不同的输出列。
+    # 这些 CTA 在相近时间访问同一地址时，可以复用 L2 中的数据。
+    grid_x = T.ceildiv(N, BN)
+    grid_y = T.ceildiv(M, BM) + E  # 为每个 expert 的 padding 预留一个 M tile。
+    assert grid_y <= 65_535, "grid.y must be <= 65535"
+    with T.Kernel(grid_x, grid_y, threads=128) as (tile_n, tile_m):
         a_shared = T.alloc_shared((BM, BK), T.bfloat16)
         b_shared = T.alloc_shared((BN, BK) if transpose_b else (BK, BN), T.bfloat16)
         acc = T.alloc_fragment((BM, BN), T.float32)
 
-        tile_m, tile_n = (bx // n_tiles, bx % n_tiles) if wide_n else (bx, by)
         padded_row = tile_m * BM
         expert = T.alloc_var(T.int32, init=0)
         for i in range(E):
@@ -63,10 +64,10 @@ def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool, wid
 
 
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
-def _grouped_k_kernel(a, dc, sizes, starts, wide_n: bool):
+def _grouped_k_kernel(a, dc, sizes, starts):
     M = T.dynamic("M", T.int32)
     E, K, N = T.const("E, K, N")
-    BM, BN, BK = _BLOCK_M, 128 if wide_n else _BLOCK_N, _BLOCK_K
+    BM, BN, BK = _BLOCK_M, _BLOCK_N, _BLOCK_K
     a: T.Tensor((M, K), T.bfloat16)
     dc: T.Tensor((M, N), T.bfloat16)
     sizes: T.Tensor((E,), T.int32)
@@ -111,11 +112,8 @@ def _grouped_m(
 ) -> torch.Tensor:
     if a.size(0) == 0:
         return a.new_empty((0, b.size(1 if transpose_b else 2)))
-    # M tile 较多时，相邻 CTA 沿 N 复用同一块 A。dX 的转置 B 路径需要更多 M tile。
-    min_m_tiles = 3 if transpose_b else 2
-    wide_n = a.size(0) >= min_m_tiles * _BLOCK_M * sizes.numel()
     with torch.cuda.device(a.device):
-        return _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b, wide_n)
+        return _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b)
 
 
 def _grouped_k(
@@ -123,10 +121,8 @@ def _grouped_k(
 ) -> torch.Tensor:
     if a.size(0) == 0:
         return a.new_zeros((sizes.numel(), a.size(1), dc.size(1)))
-    # 每个 expert 平均至少有八个归约 tile 时，沿 N 扩宽 tile 来复用 A。
-    wide_n = a.size(0) >= 8 * _BLOCK_K * sizes.numel()
     with torch.cuda.device(a.device):
-        return _grouped_k_kernel(a, dc, sizes, starts, wide_n)
+        return _grouped_k_kernel(a, dc, sizes, starts)
 
 
 class _GroupedMM(torch.autograd.Function):
