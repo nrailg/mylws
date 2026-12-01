@@ -15,10 +15,10 @@ _BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 64, 32
 
 
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
-def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool):
+def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool, wide_n: bool):
     M = T.dynamic("M", T.int32)
     E, K, N = T.const("E, K, N")
-    BM, BN, BK = _BLOCK_M, _BLOCK_N, _BLOCK_K
+    BM, BN, BK = _BLOCK_M, 128 if wide_n else _BLOCK_N, _BLOCK_K
     a: T.Tensor((M, K), T.bfloat16)
     b: T.Tensor((E, N, K) if transpose_b else (E, K, N), T.bfloat16)
     sizes: T.Tensor((E,), T.int32)
@@ -26,19 +26,24 @@ def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool):
     padded_starts: T.Tensor((E,), T.int32)
     c = T.empty((M, N), T.bfloat16)
 
-    with T.Kernel(T.ceildiv(M, BM) + E, T.ceildiv(N, BN), threads=128) as (bx, by):
+    m_tiles = T.ceildiv(M, BM) + E
+    n_tiles = T.ceildiv(N, BN)
+    # N 优先时展平到 grid.x，M tile 数可以超过 grid.y 的 65535 上限。
+    grid_x, grid_y = (m_tiles * n_tiles, 1) if wide_n else (m_tiles, n_tiles)
+    with T.Kernel(grid_x, grid_y, threads=128) as (bx, by):
         a_shared = T.alloc_shared((BM, BK), T.bfloat16)
         b_shared = T.alloc_shared((BN, BK) if transpose_b else (BK, BN), T.bfloat16)
         acc = T.alloc_fragment((BM, BN), T.float32)
 
-        padded_row = bx * BM
+        tile_m, tile_n = (bx // n_tiles, bx % n_tiles) if wide_n else (bx, by)
+        padded_row = tile_m * BM
         expert = T.alloc_var(T.int32, init=0)
         for i in range(E):
             expert = T.if_then_else(padded_row >= padded_starts[i], i, expert)
 
         local_row = padded_row - padded_starts[expert]
         row = starts[expert] + local_row
-        col = by * BN
+        col = tile_n * BN
         valid_rows = T.min(BM, sizes[expert] - local_row)
 
         T.clear(acc)
@@ -58,10 +63,10 @@ def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool):
 
 
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
-def _grouped_k_kernel(a, dc, sizes, starts):
+def _grouped_k_kernel(a, dc, sizes, starts, wide_n: bool):
     M = T.dynamic("M", T.int32)
     E, K, N = T.const("E, K, N")
-    BM, BN, BK = _BLOCK_M, _BLOCK_N, _BLOCK_K
+    BM, BN, BK = _BLOCK_M, 128 if wide_n else _BLOCK_N, _BLOCK_K
     a: T.Tensor((M, K), T.bfloat16)
     dc: T.Tensor((M, N), T.bfloat16)
     sizes: T.Tensor((E,), T.int32)
@@ -106,8 +111,11 @@ def _grouped_m(
 ) -> torch.Tensor:
     if a.size(0) == 0:
         return a.new_empty((0, b.size(1 if transpose_b else 2)))
+    # M tile 较多时，相邻 CTA 沿 N 复用同一块 A。dX 的转置 B 路径需要更多 M tile。
+    min_m_tiles = 3 if transpose_b else 2
+    wide_n = a.size(0) >= min_m_tiles * _BLOCK_M * sizes.numel()
     with torch.cuda.device(a.device):
-        return _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b)
+        return _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b, wide_n)
 
 
 def _grouped_k(
@@ -115,8 +123,10 @@ def _grouped_k(
 ) -> torch.Tensor:
     if a.size(0) == 0:
         return a.new_zeros((sizes.numel(), a.size(1), dc.size(1)))
+    # 每个 expert 平均至少有八个归约 tile 时，沿 N 扩宽 tile 来复用 A。
+    wide_n = a.size(0) >= 8 * _BLOCK_K * sizes.numel()
     with torch.cuda.device(a.device):
-        return _grouped_k_kernel(a, dc, sizes, starts)
+        return _grouped_k_kernel(a, dc, sizes, starts, wide_n)
 
 
 class _GroupedMM(torch.autograd.Function):
@@ -125,6 +135,8 @@ class _GroupedMM(torch.autograd.Function):
     def forward(
         ctx: FunctionCtx, a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor
     ) -> torch.Tensor:
+        ctx.transposed_weight_layout = not b.is_contiguous() and b.mT.is_contiguous()
+        b = b.contiguous()
         sizes = torch.diff(offs, prepend=offs.new_zeros(1))
         starts = offs - sizes
         # 每组在行数后保留至少一个 padding 行，再按 M tile 对齐。
@@ -153,7 +165,13 @@ class _GroupedMM(torch.autograd.Function):
         da = None
         if ctx.needs_input_grad[0]:
             da = _grouped_m(dc, b, sizes, starts, padded_starts, transpose_b=True)
-        db = _grouped_k(a, dc, sizes, starts) if ctx.needs_input_grad[1] else None
+        db = None
+        if ctx.needs_input_grad[1]:
+            # mT 权重的梯度直接按 leaf 的连续布局写出。
+            if ctx.transposed_weight_layout:
+                db = _grouped_k(dc, a, sizes, starts).mT
+            else:
+                db = _grouped_k(a, dc, sizes, starts)
         return da, db, None
 
 
@@ -167,4 +185,4 @@ def my_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, *, offs: torch.Tenso
     experts, weight_k, n = mat_b.shape
     assert experts == offs.numel() and experts > 0
     assert k == weight_k and min(k, n) > 0
-    return _GroupedMM.apply(mat_a.contiguous(), mat_b.contiguous(), offs)
+    return _GroupedMM.apply(mat_a.contiguous(), mat_b, offs)
