@@ -135,8 +135,6 @@ class _GroupedMM(torch.autograd.Function):
     def forward(
         ctx: FunctionCtx, a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor
     ) -> torch.Tensor:
-        ctx.transposed_weight_layout = not b.is_contiguous() and b.mT.is_contiguous()
-        b = b.contiguous()
         sizes = torch.diff(offs, prepend=offs.new_zeros(1))
         starts = offs - sizes
         # 每组在行数后保留至少一个 padding 行，再按 M tile 对齐。
@@ -165,13 +163,7 @@ class _GroupedMM(torch.autograd.Function):
         da = None
         if ctx.needs_input_grad[0]:
             da = _grouped_m(dc, b, sizes, starts, padded_starts, transpose_b=True)
-        db = None
-        if ctx.needs_input_grad[1]:
-            # mT 权重的梯度直接按 leaf 的连续布局写出。
-            if ctx.transposed_weight_layout:
-                db = _grouped_k(dc, a, sizes, starts).mT
-            else:
-                db = _grouped_k(a, dc, sizes, starts)
+        db = _grouped_k(a, dc, sizes, starts) if ctx.needs_input_grad[1] else None
         return da, db, None
 
 
@@ -180,6 +172,7 @@ def my_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, *, offs: torch.Tenso
     assert mat_a.is_cuda and mat_a.device == mat_b.device == offs.device
     assert mat_a.dtype == mat_b.dtype == torch.bfloat16
     assert mat_a.ndim == 2 and mat_b.ndim == 3
+    assert mat_b.is_contiguous(), "mat_b must be contiguous"
     assert offs.dtype == torch.int32 and offs.ndim == 1 and offs.is_contiguous()
     k = mat_a.size(1)
     experts, weight_k, n = mat_b.shape

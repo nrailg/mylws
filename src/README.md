@@ -49,7 +49,7 @@ TileLang NN kernel 用 `T.dynamic` 声明 `M`、`N`、`K`，不同形状复用�
 
 ### my_grouped_mm
 
-`my_grouped_mm(mat_a, mat_b, *, offs)` 接受按 expert 排列的输入 `[T, D_i]` 和右操作数 `[E, D_i, D_o]`。对 expert `g` 的 token 行 `s:e`，forward 计算 `mat_a[s:e] @ mat_b[g]`，输出形状为 `[T, D_o]`。输入与输出均为 CUDA BF16，kernel 使用 FP32 累加，支持一阶 autograd。TileLang 用 `T.empty` 分配输出。[PyTorch grouped_mm 接口](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.grouped_mm.html) · [TileLang grouped GEMM 示例](https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py)
+`my_grouped_mm(mat_a, mat_b, *, offs)` 接受按 expert 排列的输入 `[T, D_i]` 和连续的右操作数 `[E, D_i, D_o]`。对 expert `g` 的 token 行 `s:e`，forward 计算 `mat_a[s:e] @ mat_b[g]`，输出形状为 `[T, D_o]`。输入与输出均为 CUDA BF16，kernel 使用 FP32 累加，支持一阶 autograd。TileLang 用 `T.empty` 分配输出。[PyTorch grouped_mm 接口](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.grouped_mm.html) · [TileLang grouped GEMM 示例](https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py)
 
 `offs` 是同一设备上长度为 `E` 的连续 `int32` tensor，记录每组的累计结束位置。全部输入行都属于某个 expert，要求 `offs[-1] == T`。例如 `[2, 2, 6, 8]` 给 4 个 expert 分别分配 2、0、4、2 行。空组的权重梯度为零。
 
@@ -57,12 +57,13 @@ forward 和 `dX` 默认使用 `64 × 64` 的 tile。平均每个 expert 的行�
 
 Qwen3.8-Flash-Next 的 expert 权重 `W` 按 `[E, D_o, D_i]` 存储。`gate_up_proj` 为 `[512, 1280, 2560]`，`down_proj` 为 `[512, 2560, 640]`。[模型定义](my_chunked_ep/model/qwen4_exp/modeling_qwen4_exp.py#L940-L972) · [Checkpoint 配置](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/config.json)
 
-调用方传入连续权重的转置视图 `B = W.mT` 时，forward 用 `.contiguous()` 生成一份连续的 `B`。求 `dX` 时复用这份 `B`，用 `T.gemm` 的 `transpose_B=True` 计算 `dY @ B.T`。权重梯度按 `W` 的布局直接写出 `dW = dY.T @ X`，再用 `dW.mT` 作为 `B` 的梯度。调用方直接传入连续的 `B` 时，kernel 写出 `dB = X.T @ dY`。两种布局都在每个 expert 的 token 归约尾块补零，平均行数达到 256 时把输出 tile 从 `64 × 64` 扩为 `64 × 128`。
+backward 用 `T.gemm` 的 `transpose_B=True` 计算每个 expert 的 `dX = dY @ B.T`。权重梯度 kernel 计算 `dB = X.T @ dY`，在每个 expert 的 token 归约尾块补零，平均行数达到 256 时把输出 tile 从 `64 × 64` 扩为 `64 × 128`。
 
 ```python
 from my_gemm import my_grouped_mm
 
-y = my_grouped_mm(x, W.mT, offs=offs)  # [T, D_o]
+B = W.mT.contiguous()  # [E, D_i, D_o]
+y = my_grouped_mm(x, B, offs=offs)  # [T, D_o]
 y.backward(dy)  # x.grad [T, D_i]，W.grad [E, D_o, D_i]
 ```
 
@@ -74,7 +75,7 @@ y.backward(dy)  # x.grad [T, D_i]，W.grad [E, D_o, D_i]
 PYTHONPATH=src python -m pytest -q tests/my_gemm
 ```
 
-2026-11-30 在单张 RTX PRO 5000 Blackwell（SM120）上使用 PyTorch `2.14.1+cu130`、TileLang `0.1.12` 通过全部 11 项测试。分组用例用逐 expert 的 CPU FP32 Linear 核对输出、`dX` 和 `dW`，覆盖空组、宽 tile 的尾块、两种权重布局的梯度 stride 和超过 65535 个 M tile 的 forward。日志位于 `$MY_DFS/work/mylws/outputs/my_gemm/20261130-pro5000-bwd/pytest.log`。
+2026-12-01 在单张 RTX PRO 5000 Blackwell（SM120）上使用 PyTorch `2.14.1+cu130`、TileLang `0.1.12` 通过全部 11 项测试。分组用例用逐 expert 的 CPU FP32 Linear 核对输出、`dX` 和 `dW`，覆盖空组、宽 tile 的尾块、权重连续性断言和超过 65535 个 M tile 的 forward。日志位于 `$MY_DFS/work/mylws/outputs/my_gemm/20261201-contiguous-weight/pytest.log`。
 
 ## myfa
 
