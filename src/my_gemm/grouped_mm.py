@@ -32,19 +32,19 @@ def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool):
     grid_x = T.ceildiv(N, BN)
     grid_y = T.ceildiv(M, BM) + E  # 为每个 expert 的 padding 预留一个 M tile。
     assert grid_y <= 65_535, "grid.y must be <= 65535"
-    with T.Kernel(grid_x, grid_y, threads=128) as (tile_n, tile_m):
+    with T.Kernel(grid_x, grid_y, threads=128) as (b_x, b_y):
         a_shared = T.alloc_shared((BM, BK), T.bfloat16)
         b_shared = T.alloc_shared((BN, BK) if transpose_b else (BK, BN), T.bfloat16)
         acc = T.alloc_fragment((BM, BN), T.float32)
 
-        padded_row = tile_m * BM
+        padded_row = b_y * BM
         expert = T.alloc_var(T.int32, init=0)
         for i in range(E):
             expert = T.if_then_else(padded_row >= padded_starts[i], i, expert)
 
         local_row = padded_row - padded_starts[expert]
         row = starts[expert] + local_row
-        col = tile_n * BN
+        col = b_x * BN
         valid_rows = T.min(BM, sizes[expert] - local_row)
 
         T.clear(acc)
