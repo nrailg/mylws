@@ -125,11 +125,10 @@ class _GroupedMM(torch.autograd.Function):
         ctx: FunctionCtx, a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor
     ) -> torch.Tensor:
         needs_a, needs_b, _ = ctx.needs_input_grad
-        # 保留 forward 时的 offs，供 backward 复用同一组 expert 边界。
         ctx.save_for_backward(
             a if needs_b else None,
             b if needs_a else None,
-            offs.clone() if needs_a or needs_b else None,
+            offs,
         )
         return _grouped_m(a, b, offs)
 
