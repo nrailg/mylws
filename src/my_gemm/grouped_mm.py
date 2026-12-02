@@ -11,67 +11,61 @@ from torch.autograd.function import FunctionCtx, once_differentiable
 # TileLang grouped GEMM 示例，版权及 MIT 许可见 LICENSE.tilelang。
 # https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py
 
-# 固定 BN=128 以保留 PRO 5000 上大分组的吞吐。小分组的 dA 用 BN=64 且 grid.x 沿 M 时更快。
-_BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 128, 32
-
-
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
-def _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b: bool):
+def _grouped_m_kernel(a, b, offs, block_n: int, transpose_b: bool):
     M = T.dynamic("M", T.int32)
     E, K, N = T.const("E, K, N")
-    BM, BN, BK = _BLOCK_M, _BLOCK_N, _BLOCK_K
+    BM, BN, BK = 128, block_n, 64
     a: T.Tensor((M, K), T.bfloat16)
     b: T.Tensor((E, N, K) if transpose_b else (E, K, N), T.bfloat16)
-    sizes: T.Tensor((E,), T.int32)
-    starts: T.Tensor((E,), T.int32)
-    padded_starts: T.Tensor((E,), T.int32)
+    offs: T.Tensor((E,), T.int32)
     c = T.empty((M, N), T.bfloat16)
 
-    # 固定 tile_m 时，相邻 blockIdx.x 读取 a 中的同一组行，计算不同的输出列。
-    # 这些 CTA 在相近时间访问同一地址时，可以复用 L2 中的数据。
     grid_x = T.ceildiv(N, BN)
-    grid_y = T.ceildiv(M, BM) + E  # 为每个 expert 的 padding 预留一个 M tile。
-    assert grid_y <= 65_535, "grid.y must be <= 65535"
-    with T.Kernel(grid_x, grid_y, threads=128) as (b_x, b_y):
+    grid_y = T.ceildiv(M, BM * E)
+    # 用 int64 检查 grid.y，避免上限乘上 expert 数时溢出。
+    assert T.ceildiv(T.cast(M, T.int64), BM * E) <= 65_535, "grid.y must be <= 65535"
+    with T.Kernel(grid_x, grid_y, E, threads=BN) as (b_x, b_y, expert):
+        # 同一 expert 内，相邻 CTA 先沿 M 处理同一列的 tile，在 L2 复用权重。
+        T.use_swizzle(panel_size=4)
         a_shared = T.alloc_shared((BM, BK), T.bfloat16)
         b_shared = T.alloc_shared((BN, BK) if transpose_b else (BK, BN), T.bfloat16)
         acc = T.alloc_fragment((BM, BN), T.float32)
 
-        padded_row = b_y * BM
-        expert = T.alloc_var(T.int32, init=0)
-        for i in range(E):
-            expert = T.if_then_else(padded_row >= padded_starts[i], i, expert)
-
-        local_row = padded_row - padded_starts[expert]
-        row = starts[expert] + local_row
+        start = T.if_then_else(expert > 0, offs[expert - 1], 0)
+        end = offs[expert]
         col = b_x * BN
-        valid_rows = T.min(BM, sizes[expert] - local_row)
+        # 每个 expert 按平均 token 数分 CTA，再沿 M 处理分给该 CTA 的其余 tile。
+        tiles = T.max(0, T.ceildiv(end - start - b_y * BM, grid_y * BM))
+        for tile in T.serial(tiles):
+            row = start + (b_y + tile * grid_y) * BM
+            T.clear(acc)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=2):
+                T.copy(a[row, k * BK], a_shared)
+                if transpose_b:
+                    T.copy(b[expert, col, k * BK], b_shared)
+                else:
+                    T.copy(b[expert, k * BK, col], b_shared)
+                T.gemm(a_shared, b_shared, acc, transpose_B=transpose_b)
 
-        T.clear(acc)
-        for k in T.Pipelined(T.ceildiv(K, BK), num_stages=2):
-            T.copy(a[row, k * BK], a_shared)
-            if transpose_b:
-                T.copy(b[expert, col, k * BK], b_shared)
+            if end - row >= BM:
+                T.copy(acc, c[row, col])
             else:
-                T.copy(b[expert, k * BK, col], b_shared)
-            T.gemm(a_shared, b_shared, acc, transpose_B=transpose_b)
-
-        for i, j in T.Parallel(BM, BN):
-            if i < valid_rows:
-                c[row + i, col + j] = acc[i, j]
+                for i, j in T.Parallel(BM, BN):
+                    if row + i < end:
+                        c[row + i, col + j] = acc[i, j]
 
     return c
 
 
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
-def _grouped_k_kernel(a, dc, sizes, starts):
+def _grouped_k_kernel(a, dc, offs):
     M = T.dynamic("M", T.int32)
     E, K, N = T.const("E, K, N")
-    BM, BN, BK = _BLOCK_M, _BLOCK_N, _BLOCK_K
+    BM, BN, BK = 128, 128, 32
     a: T.Tensor((M, K), T.bfloat16)
     dc: T.Tensor((M, N), T.bfloat16)
-    sizes: T.Tensor((E,), T.int32)
-    starts: T.Tensor((E,), T.int32)
+    offs: T.Tensor((E,), T.int32)
     db = T.empty((E, K, N), T.bfloat16)
 
     with T.Kernel(T.ceildiv(K, BM), T.ceildiv(N, BN), E, threads=128) as (bx, by, expert):
@@ -79,8 +73,8 @@ def _grouped_k_kernel(a, dc, sizes, starts):
         dc_shared = T.alloc_shared((BK, BN), T.bfloat16)
         acc = T.alloc_fragment((BM, BN), T.float32)
 
-        start = starts[expert]
-        size = sizes[expert]
+        start = T.if_then_else(expert > 0, offs[expert - 1], 0)
+        size = offs[expert] - start
         row, col = bx * BM, by * BN
         T.clear(acc)
         for k in T.Pipelined(T.ceildiv(size, BK), num_stages=2):
@@ -104,25 +98,24 @@ def _grouped_k_kernel(a, dc, sizes, starts):
 def _grouped_m(
     a: torch.Tensor,
     b: torch.Tensor,
-    sizes: torch.Tensor,
-    starts: torch.Tensor,
-    padded_starts: torch.Tensor,
+    offs: torch.Tensor,
     *,
     transpose_b: bool = False,
 ) -> torch.Tensor:
+    n = b.size(1 if transpose_b else 2)
     if a.size(0) == 0:
-        return a.new_empty((0, b.size(1 if transpose_b else 2)))
+        return a.new_empty((0, n))
+    # 小 N 用 128 列 tile，保留更多 CTA。
+    block_n = 256 if n >= 2048 else 128
     with torch.cuda.device(a.device):
-        return _grouped_m_kernel(a, b, sizes, starts, padded_starts, transpose_b)
+        return _grouped_m_kernel(a, b, offs, block_n, transpose_b)
 
 
-def _grouped_k(
-    a: torch.Tensor, dc: torch.Tensor, sizes: torch.Tensor, starts: torch.Tensor
-) -> torch.Tensor:
+def _grouped_k(a: torch.Tensor, dc: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     if a.size(0) == 0:
-        return a.new_zeros((sizes.numel(), a.size(1), dc.size(1)))
+        return a.new_zeros((offs.numel(), a.size(1), dc.size(1)))
     with torch.cuda.device(a.device):
-        return _grouped_k_kernel(a, dc, sizes, starts)
+        return _grouped_k_kernel(a, dc, offs)
 
 
 class _GroupedMM(torch.autograd.Function):
@@ -131,19 +124,14 @@ class _GroupedMM(torch.autograd.Function):
     def forward(
         ctx: FunctionCtx, a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor
     ) -> torch.Tensor:
-        sizes = torch.diff(offs, prepend=offs.new_zeros(1))
-        starts = offs - sizes
-        # 每组在行数后保留至少一个 padding 行，再按 M tile 对齐。
-        padded_sizes = (sizes // _BLOCK_M + 1) * _BLOCK_M
-        padded_starts = padded_sizes.cumsum(0, dtype=torch.int32) - padded_sizes
+        needs_a, needs_b, _ = ctx.needs_input_grad
+        # 保留 forward 时的 offs，供 backward 复用同一组 expert 边界。
         ctx.save_for_backward(
-            a if ctx.needs_input_grad[1] else None,
-            b if ctx.needs_input_grad[0] else None,
-            sizes,
-            starts,
-            padded_starts if ctx.needs_input_grad[0] else None,
+            a if needs_b else None,
+            b if needs_a else None,
+            offs.clone() if needs_a or needs_b else None,
         )
-        return _grouped_m(a, b, sizes, starts, padded_starts)
+        return _grouped_m(a, b, offs)
 
     @staticmethod
     @override
@@ -154,12 +142,12 @@ class _GroupedMM(torch.autograd.Function):
         # md $$C_e = A_e B_e$$
         # md $$\nabla_{A_e} = \nabla_{C_e} B_e^\top$$
         # md $$\nabla_{B_e} = A_e^\top \nabla_{C_e}$$
-        a, b, sizes, starts, padded_starts = ctx.saved_tensors
+        a, b, offs = ctx.saved_tensors
         dc = dc.contiguous()
         da = None
         if ctx.needs_input_grad[0]:
-            da = _grouped_m(dc, b, sizes, starts, padded_starts, transpose_b=True)
-        db = _grouped_k(a, dc, sizes, starts) if ctx.needs_input_grad[1] else None
+            da = _grouped_m(dc, b, offs, transpose_b=True)
+        db = _grouped_k(a, dc, offs) if ctx.needs_input_grad[1] else None
         return da, db, None
 
 
