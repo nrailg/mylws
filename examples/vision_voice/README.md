@@ -33,6 +33,61 @@ HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0 \
   python examples/vision_voice/app.py --models-dir "$MODEL_DIR" --host 0.0.0.0 --port 8080
 ```
 
+## 在 Mac 上转发并录音
+
+Gemini 的 HTTP 地址可以上传音频。要在网页里直接录音，可以让浏览器打开 Mac 上的 `127.0.0.1`，由本地 HTTP 反向代理把请求转发到 Gemini 的 8080 端口。
+
+先在 Gemini 容器里运行 `printf '%s\n' "$__HOST_IP__"`。在能够访问 Gemini 的 Mac 上打开终端，填入该地址并用 Node.js 20 运行以下命令。
+
+```bash
+export GEMINI_HOST='<Gemini worker 的 __HOST_IP__>'
+export LOCAL_PORT=7860
+
+node <<'JS'
+const http = require("node:http");
+
+const geminiHost = process.env.GEMINI_HOST;
+const geminiPort = 8080;
+const localHost = "127.0.0.1";
+const localPort = Number(process.env.LOCAL_PORT ?? "7860");
+const localAddress = `${localHost}:${localPort}`;
+
+http.createServer((request, response) => {
+  const upstream = http.request({
+    hostname: geminiHost,
+    port: geminiPort,
+    method: request.method,
+    path: request.url,
+    headers: {
+      ...request.headers,
+      host: `${geminiHost}:${geminiPort}`,
+      "x-forwarded-host": localAddress,
+      "x-forwarded-proto": "http",
+    },
+  }, (reply) => {
+    response.writeHead(reply.statusCode, reply.headers);
+    reply.on("error", () => response.destroy());
+    reply.pipe(response);
+  });
+
+  upstream.on("error", () => {
+    if (response.headersSent) {
+      response.destroy();
+    } else {
+      response.writeHead(502);
+      response.end("Gemini Gradio is unavailable.\n");
+    }
+  });
+  response.on("close", () => upstream.destroy());
+  request.pipe(upstream);
+}).listen(localPort, localHost, () => console.log(`http://${localAddress}`));
+JS
+```
+
+在这台 Mac 的浏览器里打开终端打印的地址，默认是 `http://127.0.0.1:7860`。点击麦克风录音，首次弹窗时选择允许。Mac 上的端口可以改为 `8080` 或其他空闲端口，Gemini 仍使用 `8080`。转发在终端前台运行，按 `Ctrl+C` 停止。
+
+代理用 Gemini 的地址作为上游 `Host`，并通过 `X-Forwarded-Host` 告诉 Gradio 浏览器使用的本地地址，让接口请求和 WAV 下载都走本地入口。
+
 ## 调用 Gradio API
 
 `/ask` 接收图片、音频和回复语言，返回转写、回答、WAV 路径和每个阶段的耗时。
