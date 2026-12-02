@@ -16,11 +16,21 @@ def _assert_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
     [
         (147, 64, 128, [5, 5, 136, 147]),
         (1024, 64, 192, [0, 131, 131, 1024]),
+        (448, 64, 256, [0, 128, 128, 128, 448, 448]),
+        (256, 64, 128, [i // 2 for i in range(1, 513)]),
         (8, 2048, 1024, [2, 2, 6, 8]),
         (8, 512, 2048, [2, 2, 6, 8]),
         (0, 32, 64, [0, 0, 0, 0]),
     ],
-    ids=["ragged-tiles", "partial-n-tile", "narrow-projection", "wide-projection", "empty-input"],
+    ids=[
+        "ragged-tiles",
+        "partial-n-tile",
+        "aligned-tiles-with-empty-experts",
+        "512-experts-with-empty-groups",
+        "narrow-projection",
+        "wide-projection",
+        "empty-input",
+    ],
 )
 def test_grouped_linear(tokens: int, in_features: int, out_features: int, ends: list[int]) -> None:
     """用逐 expert 的 FP32 Linear 核对 2D 输入、3D 权重的输出及两侧梯度。"""
@@ -60,8 +70,8 @@ def test_noncontiguous_weight() -> None:
 
 
 def test_grid_y_limit() -> None:
-    """一个 expert 在 grid.y 上额外预留一个 M tile。"""
-    tokens = (65_535 - 1) * 64
+    """单个 expert 的 M tile 数决定 grid.y。"""
+    tokens = 65_535 * 128
     x = torch.ones((tokens + 1, 8), device="cuda", dtype=torch.bfloat16)
     b = torch.ones((1, 8, 8), device="cuda", dtype=x.dtype)
     offs = torch.tensor([tokens], device="cuda", dtype=torch.int32)
