@@ -10,6 +10,18 @@ import torch
 from diffusers import WanPipeline
 
 
+def _token_major_output(
+    _module: torch.nn.Module, _inputs: tuple[torch.Tensor, ...], output: torch.Tensor
+) -> torch.Tensor:
+    return output.contiguous(memory_format=torch.channels_last_3d)
+
+
+def enable_token_major_patches(pipe: WanPipeline) -> None:
+    """让两套 DiT 的 patch_embedding 经 flatten 和 transpose 后得到连续的 token layout。"""
+    pipe.transformer.patch_embedding.register_forward_hook(_token_major_output)
+    pipe.transformer_2.patch_embedding.register_forward_hook(_token_major_output)
+
+
 @contextmanager
 def _use_component(
     module: torch.nn.Module, device: torch.device, snapshot_offload: bool
