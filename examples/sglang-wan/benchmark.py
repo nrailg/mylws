@@ -36,9 +36,11 @@ def verify_video(path, args):
 
 def measure(args, render):
     samples = []
+    placement = "-resident" if args.dit_resident else ""
+    weights = "-pinned" if args.pin_offload else ""
     for index in range(args.runs + 1):
         name = "warmup" if index == 0 else f"run-{index}"
-        path = args.output_dir / f"{args.backend}-{args.gpus}gpu-{name}.mp4"
+        path = args.output_dir / f"{args.backend}-{args.gpus}gpu{placement}{weights}-{name}.mp4"
         start = perf_counter()
         render(path)
         seconds = perf_counter() - start
@@ -51,10 +53,22 @@ def measure(args, render):
 
 def benchmark_diffusers(args, sampling):
     device = torch.device("cuda:0")
+    snapshot_offload = args.backend == "mylws"
     start = perf_counter()
-    pipe = load_pipeline(args.model_path, device)
+    pipe = load_pipeline(args.model_path, device, model_cpu_offload=not snapshot_offload)
     pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=FLOW_SHIFT)
     pipe.set_progress_bar_config(disable=True)
+    if args.pin_offload:
+        components = [pipe.text_encoder, pipe.vae]
+        if not args.dit_resident:
+            components.extend((pipe.transformer, pipe.transformer_2))
+        for component in components:
+            for weight in component.parameters():
+                weight.data = weight.detach().pin_memory()
+    if args.dit_resident:
+        pipe.transformer.to(device, non_blocking=True)
+        pipe.transformer_2.to(device, non_blocking=True)
+    torch.cuda.synchronize(device)
     print(f"load_seconds={perf_counter() - start:.3f}", flush=True)
 
     def render(path):
@@ -62,16 +76,21 @@ def benchmark_diffusers(args, sampling):
             pipe,
             **sampling,
             generator=torch.Generator(device=device).manual_seed(args.seed),
+            snapshot_offload=snapshot_offload,
         )
         torch.cuda.synchronize(device)
         assert frames.shape == (args.num_frames, args.height, args.width, 3), frames.shape
         export_to_video(frames, str(path), fps=FPS)
 
+    torch.cuda.reset_peak_memory_stats(device)
     measure(args, render)
+    print(f"peak_allocated_gib={torch.cuda.max_memory_allocated(device) / 2**30:.3f}", flush=True)
+    print(f"peak_reserved_gib={torch.cuda.max_memory_reserved(device) / 2**30:.3f}", flush=True)
 
 
 def benchmark_sglang(args, sampling):
-    dit_placement = "resident" if args.gpus == 8 else "component-offload"
+    dit_placement = "resident" if args.gpus == 8 or args.dit_resident else "component-offload"
+    vae_placement = "resident" if args.gpus == 8 else "component-offload"
     start = perf_counter()
     with DiffGenerator.from_pretrained(
         model_path=str(args.model_path),
@@ -86,7 +105,7 @@ def benchmark_sglang(args, sampling):
         component_residency={
             "dit": dit_placement,
             "text_encoder": "component-offload",
-            "vae": dit_placement,
+            "vae": vae_placement,
         },
         component_precisions={"text_encoder": "bf16"},
         enable_torch_compile=False,
@@ -120,10 +139,12 @@ def benchmark_sglang(args, sampling):
 
 def main():
     parser = argparse.ArgumentParser(description="Measure Wan2.2 latency through MP4 export.")
-    parser.add_argument("backend", choices=("diffusers", "sglang"))
+    parser.add_argument("backend", choices=("diffusers", "mylws", "sglang"))
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--gpus", type=int, choices=(1, 8), default=1)
+    parser.add_argument("--dit-resident", action="store_true", help="Keep both DiTs on GPU.")
+    parser.add_argument("--pin-offload", action="store_true", help="Pin offloaded CPU weights.")
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--num-frames", type=int, default=17)
@@ -133,6 +154,8 @@ def main():
     args = parser.parse_args()
     assert args.runs > 0
     assert args.backend == "sglang" or args.gpus == 1
+    assert not args.dit_resident or args.backend != "diffusers"
+    assert not args.pin_offload or args.backend == "mylws"
     assert torch.cuda.device_count() == args.gpus
     assert (args.model_path / "model_index.json").is_file(), args.model_path
     args.output_dir = args.output_dir.resolve()
@@ -147,13 +170,14 @@ def main():
     }
     print(
         f"{args.backend} gpus={args.gpus} {args.width}x{args.height} "
-        f"frames={args.num_frames} steps={args.num_inference_steps} seed={args.seed}",
+        f"frames={args.num_frames} steps={args.num_inference_steps} seed={args.seed} "
+        f"dit_resident={args.dit_resident or args.gpus == 8} pin_offload={args.pin_offload}",
         flush=True,
     )
-    if args.backend == "diffusers":
-        benchmark_diffusers(args, sampling)
-    else:
+    if args.backend == "sglang":
         benchmark_sglang(args, sampling)
+    else:
+        benchmark_diffusers(args, sampling)
 
 
 if __name__ == "__main__":
