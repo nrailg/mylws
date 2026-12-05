@@ -159,3 +159,12 @@ CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py mylws \
 同卡的原始 Diffusers 为 71.81 秒，SGLang component offload 为 18.87 秒。原始 Diffusers 的一次 75.33 秒 trace 中，两套 DiT 权重的 D2H 共约 34.74 秒，所有组件的 H2D 共约 7.04 秒。三组 mylws 各取一个 MP4，解码后均与原始 Diffusers 逐像素一致。
 
 两套 DiT 常驻时，峰值 reserved 显存为 70.42 GiB，预热出现一次 allocator 分配告警，预热和三次正式生成均完成。Trace 和视频位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-05-opt-8b2882c6/`。
+
+同尺寸的 40 步对照在 `mylws --pin-offload` 和 `sglang` 两组命令都加上 `--num-inference-steps 40`。两边均在单卡上分阶段搬运组件，high-noise 和 low-noise DiT 分别运行 26 步和 14 步。
+
+| 40 步单卡配置 | 三次生成（秒） | 中位数（秒） |
+| --- | ---: | ---: |
+| mylws pinned snapshot offload | 175.37, 175.38, 175.39 | 175.38 |
+| SGLang component offload | 139.46, 139.45, 139.40 | 139.45 |
+
+mylws 峰值 allocated 显存为 27.63 GiB，8 个 MP4 均通过校验。4 步和 40 步原始计时见同一目录下的 `pinned-residency.log`。
