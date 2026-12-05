@@ -8,11 +8,12 @@
 
 ## 运行
 
-在单台 8× RTX PRO 5000 节点上运行。需要 CUDA Toolkit 12.8、NCCL 2.28.9 的
-开发包，以及节点内 GPU 全互连 CUDA P2P。每台节点独立运行一次。
+在单台 8 GPU 节点上运行。需要 CUDA Toolkit 12.8、NCCL 2.28.9 的开发包，以及节点内
+GPU 全互连 CUDA P2P。默认编译目标 `sm_120` 对应 RTX PRO 5000，H20 使用 `sm_90`。
 
 ```bash
 bash examples/nccl-simple-lsa/run.sh
+CUDA_ARCH=sm_90 bash examples/nccl-simple-lsa/run.sh
 ```
 
 基线使用同一块 `ncclMemAlloc` buffer 调用默认的 in-place `ncclAllReduce`，随后注册
@@ -38,6 +39,25 @@ NCCL 版本为 2.28.9。四组各自完成节点内 AllReduce，32 个 rank 的�
 加速比适用于本例的默认 `ncclAllReduce` 基线和 PCIe 拓扑。
 
 原始日志位于 `outputs/nccl-simple-lsa/2026-12-05-pro5000/benchmark.log`。
+
+### H20 NVLink
+
+同日用同一 benchmark 在单台 8× H20 节点跑了三轮，使用 NCCL 2.28.9。
+拓扑中每对 GPU 均为 `NV18`，每轮的 8 个 rank 均通过校验。下表取三轮中位数。
+
+| 每 rank 消息大小 | `ncclAllReduce` | Simple LSA | 加速比 |
+| ---: | ---: | ---: | ---: |
+| 4 KiB | 36.42 µs | 23.74 µs | 1.53× |
+| 1 MiB | 43.10 µs | 32.19 µs | 1.34× |
+| 16 MiB | 137.25 µs | 129.95 µs | 1.06× |
+
+16 MiB 时，H20 上的 Simple LSA 比 RTX PRO 5000 上快 5.74×，对应 **225.9 GB/s**
+单向等效 payload 带宽。NVLink 4 的每 GPU 双向额定带宽为 900 GB/s，按 450 GB/s 单向
+上限估算，16 MiB 的理想下限约 65.2 µs。H20 上两条路径的耗时都大幅下降，所以 Simple LSA
+相对同机默认 NCCL 基线的提升缩小到约 6%。跨平台结果同时包含 GPU 和互连的差异。
+[NVIDIA NVLink 规格](https://www.nvidia.com/en-us/data-center/nvlink/)
+
+原始日志位于 `outputs/nccl-simple-lsa/2026-12-05-h20/benchmark.log`。
 
 ## PCIe 带宽估算
 
