@@ -11,7 +11,7 @@ from diffusers.utils import export_to_video
 from sglang.multimodal_gen import DiffGenerator
 
 from diffusers_baseline import DEFAULT_PROMPT, load_pipeline
-from my_wan import generate_video
+from my_wan import enable_token_major_patches, generate_video
 
 
 FLOW_SHIFT = 12.0
@@ -38,9 +38,10 @@ def measure(args, render):
     samples = []
     placement = "-resident" if args.dit_resident else ""
     weights = "-pinned" if args.pin_offload else ""
+    layout = "-token-major" if args.token_major else ""
     for index in range(args.runs + 1):
         name = "warmup" if index == 0 else f"run-{index}"
-        path = args.output_dir / f"{args.backend}-{args.gpus}gpu{placement}{weights}-{name}.mp4"
+        path = args.output_dir / f"{args.backend}-{args.gpus}gpu{placement}{weights}{layout}-{name}.mp4"
         start = perf_counter()
         render(path)
         seconds = perf_counter() - start
@@ -58,6 +59,8 @@ def benchmark_diffusers(args, sampling):
     pipe = load_pipeline(args.model_path, device, model_cpu_offload=not snapshot_offload)
     pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=FLOW_SHIFT)
     pipe.set_progress_bar_config(disable=True)
+    if args.token_major:
+        enable_token_major_patches(pipe)
     if args.pin_offload:
         components = [pipe.text_encoder, pipe.vae]
         if not args.dit_resident:
@@ -145,6 +148,7 @@ def main():
     parser.add_argument("--gpus", type=int, choices=(1, 8), default=1)
     parser.add_argument("--dit-resident", action="store_true", help="Keep both DiTs on GPU.")
     parser.add_argument("--pin-offload", action="store_true", help="Pin offloaded CPU weights.")
+    parser.add_argument("--token-major", action="store_true", help="Use contiguous DiT patch tokens.")
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--num-frames", type=int, default=17)
@@ -156,6 +160,7 @@ def main():
     assert args.backend == "sglang" or args.gpus == 1
     assert not args.dit_resident or args.backend != "diffusers"
     assert not args.pin_offload or args.backend == "mylws"
+    assert not args.token_major or args.backend == "mylws"
     assert torch.cuda.device_count() == args.gpus
     assert (args.model_path / "model_index.json").is_file(), args.model_path
     args.output_dir = args.output_dir.resolve()
@@ -171,7 +176,8 @@ def main():
     print(
         f"{args.backend} gpus={args.gpus} {args.width}x{args.height} "
         f"frames={args.num_frames} steps={args.num_inference_steps} seed={args.seed} "
-        f"dit_resident={args.dit_resident or args.gpus == 8} pin_offload={args.pin_offload}",
+        f"dit_resident={args.dit_resident or args.gpus == 8} pin_offload={args.pin_offload} "
+        f"token_major={args.token_major}",
         flush=True,
     )
     if args.backend == "sglang":
