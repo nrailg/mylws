@@ -4,7 +4,7 @@
 
 `diffusers_baseline.py` 在单张 CUDA GPU 上运行 Wan2.2-T2V-A14B，生成一段 832×480、17 帧、16 fps 的 MP4。去噪循环来自 Diffusers 0.37.0，使用 high-noise / low-noise BF16 DiT、CFG 和 FP32 VAE。模块通过 `enable_model_cpu_offload` 按执行顺序搬到 GPU。
 
-在下文的 venv 中使用 Diffusers 0.37.0。若尚未安装 `accelerate`，在同一 venv 安装它以启用 component offload。从仓库根目录运行。
+在下文的 venv 中使用 Diffusers 0.37.0 和 `accelerate`。从仓库根目录运行。
 
 ```bash
 source /opt/venvs/mylws-sglang-wan-100/bin/activate
@@ -17,7 +17,7 @@ ffprobe -v error -select_streams v:0 -count_frames \
   -of default=noprint_wrappers=1 outputs/sglang-wan/wan22-diffusers.mp4
 ```
 
-本地用小型随机权重在 CPU 上核对了去噪循环。4 步分别调用 high-noise 和 low-noise DiT 各 4 次（含 CFG），解码后与 Diffusers `WanPipeline` 逐像素相同，并通过 H.264 MP4 校验。完整 A14B checkpoint 的 GPU 验证待补。
+本地用小型随机权重在 CPU 上核对了去噪循环。4 步分别调用 high-noise 和 low-noise DiT 各 4 次（含 CFG），解码后与 Diffusers `WanPipeline` 逐像素相同。完整 A14B checkpoint 在 Gemini launcher 单张 RTX PRO 5000 72 GB 上也通过了 H.264 MP4 校验。
 
 ## SGLang
 
@@ -26,16 +26,16 @@ ffprobe -v error -select_streams v:0 -count_frames \
 ### 创建 Python venv
 
 需要 Linux、Python 3.12、支持 CUDA 13.0 的 NVIDIA driver，以及用来验证 MP4 的 `ffprobe`。
-在新 worker 上用 `uv` 创建环境并安装 SGLang。
+用 `uv` 创建环境，安装 SGLang 和 Diffusers component offload 所需的 `accelerate`。
 
 ```bash
 uv venv --python 3.12 /opt/venvs/mylws-sglang-wan-100
 uv pip install --python /opt/venvs/mylws-sglang-wan-100/bin/python \
   --default-index https://pypi.org/simple/ \
-  --prerelease allow 'sglang[diffusion]==1.0.0'
+  --prerelease allow 'sglang[diffusion]==1.0.0' 'accelerate==1.16.0'
 ```
 
-实测时，`uv venv` 的 `--python` 指向 worker 上已有的 Python 3.12.13 解释器 `/opt/venvs/mylws-qwen-sglang-fh0UjG/bin/python`。
+Gemini launcher 已提供 Python 3.12 时，可以把 `uv venv` 的 `--python` 指向 `/opt/venvs/qwen-image-sglang-0523/bin/python`。
 
 ### 启动
 
@@ -101,3 +101,36 @@ ffprobe -v error -select_streams v:0 -count_frames \
 两次请求使用同一 prompt 依次执行，`ffprobe` 均确认输出为 16 fps 的 H.264 MP4。耗时包括提交、轮询、下载和媒体校验，首个请求包含 FlashInfer kernel JIT。显存通过 `nvidia-smi` 约每 2 秒采样，取 8 卡中的最高值。
 
 视频和日志位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-03-tp4-cfg2-962d7cb8/`。
+
+## 速度对照
+
+依次运行两个 backend，单卡对照使用同一张 GPU、同一 DFS checkpoint、BF16 DiT 和 text encoder、FP32 VAE。两边使用相同的 prompt、尺寸、帧数、步数、seed、CFG 和 `flow_shift=12`。两个 UniPC 实现的 sigma 序列略有差异，但 high-noise 和 low-noise DiT 的步数相同，4 步为 3+1，40 步为 26+14。单卡均使用 component offload，SGLang 的 8 卡配置单独报告。
+
+`benchmark.py` 先预热 1 次，再跑 3 次取中位数。每次从提交生成到 MP4 写完计时，模型加载单列。两边都使用 x264 `medium` preset，计时结束后用 `ffprobe` 核对实际 MP4 的编码、分辨率、帧数和帧率。SGLang 关闭跨请求 conditioning cache。默认小样本为 832×480、17 帧、4 步，完整尺寸可给两边都追加 `--width 1280 --height 720 --num-frames 81 --num-inference-steps 40`。
+
+```bash
+source /opt/venvs/mylws-sglang-wan-100/bin/activate
+model_path="${MY_DFS:?}/hf-hub/Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+mkdir -p outputs
+run_dir="$(mktemp -d "$PWD/outputs/sglang-wan-compare.XXXXXX")"
+common_args=(--model-path "$model_path" --output-dir "$run_dir")
+export PYTHONPATH=src HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export SGLANG_CACHE_DIT_ENABLED=false
+
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py diffusers "${common_args[@]}"
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py sglang "${common_args[@]}"
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python examples/sglang-wan/benchmark.py sglang \
+  --gpus 8 "${common_args[@]}"
+```
+
+### Gemini launcher 实测
+
+2026-12-05 在单台 Gemini launcher 上运行，GPU 为 RTX PRO 5000 Blackwell 72 GB。使用 PyTorch 2.14.1+cu130、Diffusers 0.37.0、SGLang 1.0.0 和 Torch SDPA，直接从 DFS 读取同一份模型权重。
+
+| Backend | GPU | 加载（秒） | 预热（秒） | 3 次生成（秒） | 中位数（秒） |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Diffusers | 1 | 229.95 | 218.78 | 71.81, 71.92, 71.30 | 71.81 |
+| SGLang | 1 | 234.71 | 95.36 | 18.88, 18.87, 18.81 | 18.87 |
+| SGLang (`TP4 × CFG2`) | 8 | 525.11 | 13.71 | 6.66, 6.62, 6.62 | 6.62 |
+
+生成规格为 832×480、17 帧、4 个去噪步骤，12 个 MP4 均通过校验。SGLang 单卡的生成用时是 Diffusers 的 26.3%。加载时间按表中顺序测量，受到 DFS 读缓存影响。视频、`benchmark.log` 和 `environment.log` 位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-05-launcher-90cdc68b/`。
