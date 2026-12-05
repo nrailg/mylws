@@ -15,6 +15,7 @@ Lightweight implementations and examples for personal learning.
 - [AllGather context parallelism](examples/context_parallel_all_gather/README.md) overlaps KV head-group communication with BSHD FlashAttention-3/4 forward and compares serial, async, and full Gather execution.
 - [NCCL window registration](examples/nccl-wnd-reg/README.md) demonstrates symmetric windows and measures AllGather latency in C++.
 - [NCCL Simple LSA Kernel](examples/nccl-simple-lsa/README.md) verifies a device-side in-place AllReduce over PCIe P2P.
+- [NCCL Pure GIN AlltoAll](examples/nccl-gin-alltoall/README.md) compares device-initiated network AlltoAll with `ncclAlltoAll`.
 - [CUDA Graph with autograd](examples/cuda_graph_autograd/README.md) captures a single function inside an eager training loop.
 - [CuTe C++ basics](examples/cute/README.md) covers Layout, Tensor, slicing, tiling, thread partition, layout algebra, CUDA SGEMM, and Hopper WGMMA with TMA.
 - [Ray + NIXL communication](examples/ray_nixl/README.md): Transfer GPU tensors between two actors using `ray.put` / `ray.get`.
