@@ -26,14 +26,17 @@ def parse_args():
     return parser.parse_args()
 
 
-def load_pipeline(model_path: Path, device: torch.device) -> WanPipeline:
+def load_pipeline(
+    model_path: Path, device: torch.device, *, model_cpu_offload: bool = True
+) -> WanPipeline:
     vae = AutoencoderKLWan.from_pretrained(
         model_path, subfolder="vae", torch_dtype=torch.float32, local_files_only=True
     )
     pipe = WanPipeline.from_pretrained(
         model_path, vae=vae, torch_dtype=torch.bfloat16, local_files_only=True
     )
-    pipe.enable_model_cpu_offload(device=device)
+    if model_cpu_offload:
+        pipe.enable_model_cpu_offload(device=device)
     return pipe
 
 

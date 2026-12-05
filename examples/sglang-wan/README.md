@@ -134,3 +134,28 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python examples/sglang-wan/benchmark.py sgl
 | SGLang (`TP4 × CFG2`) | 8 | 525.11 | 13.71 | 6.66, 6.62, 6.62 | 6.62 |
 
 生成规格为 832×480、17 帧、4 个去噪步骤，12 个 MP4 均通过校验。SGLang 单卡的生成用时是 Diffusers 的 26.3%。加载时间按表中顺序测量，受到 DFS 读缓存影响。视频、`benchmark.log` 和 `environment.log` 位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-05-launcher-90cdc68b/`。
+
+### mylws 单卡 weight placement
+
+`mylws` backend 使用 snapshot offload。CPU 保留原始权重的 storage，text encoder、当前 DiT 和 VAE 分阶段上卡。阶段结束时释放 GPU 权重并恢复 CPU storage，GPU 上的 live buffers 正常搬回 CPU。[SGLang snapshot offload](https://github.com/sgl-project/sglang/pull/38535)
+
+`--pin-offload` 在加载时把 offloaded weights 放入 pinned memory，完整模型的权重约占 64 GiB pinned host RAM。加 `--dit-resident` 时，两套 DiT 都驻留在 GPU，只有 text encoder 和 VAE 使用 snapshot offload。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py mylws \
+  "${common_args[@]}" --pin-offload
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py mylws \
+  "${common_args[@]}" --pin-offload --dit-resident
+```
+
+同一张 RTX PRO 5000 72 GB 上，使用上表的 832×480、17 帧、4 步配置。
+
+| mylws 配置 | 生成中位数（秒） | 峰值 allocated 显存（GiB） |
+| --- | ---: | ---: |
+| Snapshot offload | 27.88 | 27.62 |
+| Pinned snapshot offload | 20.56 | 27.62 |
+| 两套 DiT 常驻，text encoder 和 VAE 使用 pinned snapshot | 19.36 | 64.35 |
+
+同卡的原始 Diffusers 为 71.81 秒，SGLang component offload 为 18.87 秒。原始 Diffusers 的一次 75.33 秒 trace 中，两套 DiT 权重的 D2H 共约 34.74 秒，所有组件的 H2D 共约 7.04 秒。三组 mylws 各取一个 MP4，解码后均与原始 Diffusers 逐像素一致。
+
+两套 DiT 常驻时，峰值 reserved 显存为 70.42 GiB，预热出现一次 allocator 分配告警，预热和三次正式生成均完成。Trace 和视频位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-05-opt-8b2882c6/`。
