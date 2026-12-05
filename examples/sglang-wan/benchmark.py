@@ -92,29 +92,55 @@ def benchmark_diffusers(args, sampling):
 
 
 def benchmark_sglang(args, sampling):
-    dit_placement = "resident" if args.gpus == 8 or args.dit_resident else "component-offload"
-    vae_placement = "resident" if args.gpus == 8 else "component-offload"
-    start = perf_counter()
-    with DiffGenerator.from_pretrained(
+    options = dict(
         model_path=str(args.model_path),
         backend="sglang",
         num_gpus=args.gpus,
         tp_size=4 if args.gpus == 8 else 1,
         cfg_parallel_degree=2 if args.gpus == 8 else 1,
         sp_degree=1,
-        performance_mode="manual",
-        attention_backend="torch_sdpa",
         use_fsdp_inference=False,
-        component_residency={
-            "dit": dit_placement,
-            "text_encoder": "component-offload",
-            "vae": vae_placement,
-        },
         component_precisions={"text_encoder": "bf16"},
         enable_torch_compile=False,
-        disable_conditioning_cache=True,
         warmup_mode="off",
-    ) as generator:
+    )
+    if args.sglang_profile == "auto":
+        options.update(performance_mode="auto")
+    elif args.sglang_profile in ("resident", "resident-compile"):
+        options.update(
+            performance_mode="speed",
+            component_residency={
+                "dit": "resident",
+                "text_encoder": "snapshot-offload",
+                "vae": "snapshot-offload",
+            },
+            component_attention_backends={
+                "transformer": "torch_cudnn_sdpa",
+                "transformer_2": "torch_cudnn_sdpa",
+            },
+        )
+        if args.sglang_profile == "resident-compile":
+            options.update(
+                enable_torch_compile=True,
+                regional_compile=True,
+                offload_during_compile=False,
+            )
+    else:
+        dit_placement = "resident" if args.gpus == 8 or args.dit_resident else "component-offload"
+        vae_placement = "resident" if args.gpus == 8 else "component-offload"
+        options.update(
+            performance_mode="manual",
+            attention_backend="torch_sdpa",
+            component_residency={
+                "dit": dit_placement,
+                "text_encoder": "component-offload",
+                "vae": vae_placement,
+            },
+            disable_conditioning_cache=True,
+        )
+
+    start = perf_counter()
+    with DiffGenerator.from_pretrained(**options) as generator:
         print(f"load_seconds={perf_counter() - start:.3f}", flush=True)
 
         def render(path):
@@ -127,6 +153,7 @@ def benchmark_sglang(args, sampling):
                     "fps": FPS,
                     "seed": args.seed,
                     "generator_device": "cuda",
+                    "quality": "lossless",
                     "x264_preset": "medium",
                     "save_output": True,
                     "output_path": str(path.parent),
@@ -149,6 +176,10 @@ def main():
     parser.add_argument("--dit-resident", action="store_true", help="Keep both DiTs on GPU.")
     parser.add_argument("--pin-offload", action="store_true", help="Pin offloaded CPU weights.")
     parser.add_argument("--token-major", action="store_true", help="Use contiguous DiT patch tokens.")
+    parser.add_argument(
+        "--sglang-profile", choices=("reference", "auto", "resident", "resident-compile"),
+        default="reference", help="Select the SGLang runtime configuration.",
+    )
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--num-frames", type=int, default=17)
@@ -161,9 +192,14 @@ def main():
     assert not args.dit_resident or args.backend != "diffusers"
     assert not args.pin_offload or args.backend == "mylws"
     assert not args.token_major or args.backend == "mylws"
+    if args.sglang_profile != "reference":
+        assert args.backend == "sglang" and args.gpus == 1 and not args.dit_resident
+        args.dit_resident = args.sglang_profile in ("resident", "resident-compile")
     assert torch.cuda.device_count() == args.gpus
     assert (args.model_path / "model_index.json").is_file(), args.model_path
     args.output_dir = args.output_dir.resolve()
+    if args.sglang_profile != "reference":
+        args.output_dir /= args.sglang_profile
     args.output_dir.mkdir(parents=True, exist_ok=True)
     sampling = {
         "prompt": DEFAULT_PROMPT,
@@ -177,7 +213,7 @@ def main():
         f"{args.backend} gpus={args.gpus} {args.width}x{args.height} "
         f"frames={args.num_frames} steps={args.num_inference_steps} seed={args.seed} "
         f"dit_resident={args.dit_resident or args.gpus == 8} pin_offload={args.pin_offload} "
-        f"token_major={args.token_major}",
+        f"token_major={args.token_major} sglang_profile={args.sglang_profile}",
         flush=True,
     )
     if args.backend == "sglang":
