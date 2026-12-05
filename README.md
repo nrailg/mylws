@@ -24,4 +24,4 @@ Lightweight implementations and examples for personal learning.
 - [TensorDict quickstart](examples/tq/README.md#tensordict-quickstart): Batch indexing, field operations, and batch transformations.
 - [Langfuse quickstart](examples/langfuse/README.md): Trace a recursive tree of questions and generated answers.
 - [Voice questions about an image](examples/vision_voice/README.md) connects Whisper, Qwen3-VL, and Qwen3-TTS through Gradio.
-- [SGLang Wan2.2-T2V-A14B](examples/sglang-wan/README.md) serves both DiT experts on eight GPUs and checks the generated MP4.
+- [Wan2.2-T2V-A14B](examples/sglang-wan/README.md) generates MP4 with a minimal Diffusers pipeline and serves the same checkpoint with SGLang.
