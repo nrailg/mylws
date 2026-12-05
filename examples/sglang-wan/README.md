@@ -174,3 +174,41 @@ Token-major layout 的编码前 RGB 帧与原布局逐像素一致。
 | SGLang component offload | 139.46, 139.45, 139.40 | 139.45 |
 
 mylws 的两组峰值 allocated 显存为 27.62–27.63 GiB，12 个 MP4 均通过校验。两组 mylws 各取一个 MP4，解码后逐像素一致。4 步和 40 步原始计时见同一目录下的 `pinned-residency.log` 和 `compute-ablation.log`。
+
+### SGLang 原生配置对照
+
+本例使用 SGLang v1.0.0。在 RTX PRO 5000 72 GB 上，Wan2.2 A14B 的 `auto` 配置为两套 DiT 启用 layerwise offload，DiT 的 prefetch window 为 2。计算当前层时用独立 CUDA stream 搬入即将使用的层，完成后释放对应的 GPU 权重。[Wan 部署配置](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/configs/pipeline_configs/wan.py#L308-L324) · [Layerwise offload 实现](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/managers/memory_managers/layerwise_offload.py#L996-L1008)
+
+| `--sglang-profile` | DiT 权重 | DiT attention | 跨请求 conditioning cache |
+| --- | --- | --- | --- |
+| `reference` | Component offload | Torch SDPA | 关闭 |
+| `auto` | 默认 layerwise offload | Torch SDPA | 开启 |
+| `resident` | 两套 DiT 常驻，text encoder 和 VAE 使用 snapshot offload | cuDNN SDPA | 开启 |
+| `resident-compile` | 与 `resident` 相同，并启用 DiT regional compile 和 VAE compile | cuDNN SDPA | 开启 |
+
+三组使用 `quality=lossless`、BF16 DiT 和 FP32 VAE。默认会按适用条件使用 packed QKV、Wan VAE 的 `channels_last_3d` 和其他 native fusion。Conditioning cache 在同一 prompt 再次请求时复用编码。FP8、稀疏 attention、Cache-DiT 和 CFG Gate 会改变计算，属于另一类对照。[SGLang 优化与 quality 配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/performance-optimization.mdx)
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py sglang \
+  --model-path "$model_path" --output-dir "$run_dir/4-steps" --sglang-profile auto
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py sglang \
+  --model-path "$model_path" --output-dir "$run_dir/4-steps" --sglang-profile resident
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
+  python examples/sglang-wan/benchmark.py sglang \
+  --model-path "$model_path" --output-dir "$run_dir/4-steps" --sglang-profile resident-compile
+```
+
+40 步对照把输出目录改为 `"$run_dir/40-steps"` 并加上 `--num-inference-steps 40`。
+
+| SGLang 单卡配置 | 4 步中位数（秒） | 40 步中位数（秒） | 正式样本峰值 reserved 显存（GiB） |
+| --- | ---: | ---: | ---: |
+| `reference` | 18.87 | 139.45 | 41.92 |
+| `auto` | 16.37 | 138.75 | 15.23 |
+| `resident` | 16.98 | 144.98 | 69.26 |
+| `resident-compile` | 16.23 | 136.57 | 69.87 |
+
+这组单卡 workload 优先用 `auto`。`resident-compile` 对 4 步和 40 步分别省 0.13 秒和 2.18 秒，正式样本的 reserved 显存增加约 54.64 GiB。该编译配置在 72 GB 卡上使用 `expandable_segments`，4 步预热耗时 68.49 秒。
+
+7,800 token、head dim 128 的 BF16 self-attention 单算子微测中，Torch SDPA 为 5.78 ms，cuDNN SDPA 为 5.20 ms。完整生成以表中数据为准。Dynamic batching 和 async output save 面向有多个请求排队的 serving，breakable CUDA graph 与 regional compile 使用不同执行路径。[SGLang 性能配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/performance-optimization.mdx)
+
+本次配置对照的 24 个 MP4 均通过校验。配置解析、attention 微测、原始计时和视频位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-05-opt-8b2882c6/sglang-config/`。
