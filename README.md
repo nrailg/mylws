@@ -11,6 +11,7 @@ Lightweight implementations and examples for personal learning.
 
 ## Examples
 
+- [AllGather + GEMM](examples/ag_gemm/README.md) pipelines NCCL AllGather with GEMM and shows how to measure SM contention.
 - [AllGather context parallelism](examples/context_parallel_all_gather/README.md) overlaps KV head-group communication with BSHD FlashAttention-3/4 forward and compares serial, async, and full Gather execution.
 - [CUDA Graph with autograd](examples/cuda_graph_autograd/README.md) captures a single function inside an eager training loop.
 - [CuTe C++ basics](examples/cute/README.md) covers Layout, Tensor, slicing, tiling, thread partition, layout algebra, CUDA SGEMM, and Hopper WGMMA with TMA.
