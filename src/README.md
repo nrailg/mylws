@@ -118,3 +118,7 @@ GPU 测试日志位于 `$MY_DFS/work/mylws/outputs/my_fp8_quant/20261118/pytest-
 ## my_chunked_ep
 
 G-Core 的 chunkedEP 使用 `Qwen/Qwen3.8-Flash-Next`。本地 Qwen4-Exp 实现和 Transformers v5.24.0 分别加载 BF16 checkpoint，记录加载耗时并逐位比较 forward logits。[运行命令与实验记录](my_chunked_ep/README.md)
+
+## my_wan
+
+`generate_video` 从 Diffusers `WanPipeline` 取出 text encoder、两套 DiT、scheduler 和 VAE。每个 timestep 根据 `boundary_ratio` 选择 DiT，合并 conditional 和 unconditional 预测，再由 scheduler 更新 latent。最后用 VAE 解码。[Wan2.2 运行命令](../examples/sglang-wan/README.md#diffusers-baseline) · [Diffusers v0.37.0 WanPipeline](https://github.com/huggingface/diffusers/blob/v0.37.0/src/diffusers/pipelines/wan/pipeline_wan.py#L549-L666)
