@@ -10,6 +10,44 @@ import torch
 from diffusers import WanPipeline
 
 
+def enable_dit_layerwise_offload(
+    pipe: WanPipeline, device: torch.device, *, pin_weights: bool = True
+) -> None:
+    """两套 DiT 按 block 上卡，在独立 CUDA stream 预取下一层。"""
+    with torch.cuda.device(device):
+        for model in (pipe.transformer, pipe.transformer_2):
+            model.enable_group_offload(
+                onload_device=device,
+                offload_device=torch.device("cpu"),
+                offload_type="block_level",
+                num_blocks_per_group=1,
+                use_stream=True,
+                record_stream=True,
+                low_cpu_mem_usage=not pin_weights,
+            )
+
+
+@contextmanager
+def _use_layerwise_dit(model: torch.nn.Module, device: torch.device) -> Iterator[None]:
+    with torch.cuda.device(device):
+        try:
+            yield
+        except BaseException:
+            # Diffusers 只在 forward 成功后释放当前 group。
+            torch.cuda.synchronize(device)
+            for module in model.modules():
+                hooks = getattr(module, "_diffusers_hook", None)
+                if hooks is None:
+                    continue
+                offload = hooks.get_hook("group_offloading")
+                if offload is not None and offload.group.offload_leader is module:
+                    offload.group.offload_()
+            tracker = model._diffusers_hook.get_hook("lazy_prefetch_group_offloading")
+            if tracker is not None:
+                tracker.execution_order.clear()
+            raise
+
+
 def _token_major_output(
     _module: torch.nn.Module, _inputs: tuple[torch.Tensor, ...], output: torch.Tensor
 ) -> torch.Tensor:
@@ -43,6 +81,28 @@ def _use_component(
 
 
 @torch.no_grad()
+def encode_conditioning(
+    pipe: WanPipeline,
+    prompt: str,
+    negative_prompt: str,
+    device: torch.device,
+    *,
+    snapshot_offload: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """编码一个请求的两路 CFG prompt。"""
+    with _use_component(pipe.text_encoder, device, snapshot_offload):
+        prompt_embeds, negative_prompt_embeds = pipe.encode_prompt(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            do_classifier_free_guidance=True,
+            max_sequence_length=512,
+            device=device,
+        )
+    dtype = pipe.transformer.dtype
+    return prompt_embeds.to(dtype), negative_prompt_embeds.to(dtype)
+
+
+@torch.no_grad()
 def generate_video(
     pipe: WanPipeline,
     prompt: str,
@@ -54,10 +114,15 @@ def generate_video(
     num_inference_steps: int,
     generator: torch.Generator,
     snapshot_offload: bool = False,
+    dit_layerwise_offload: bool = False,
+    text_kv_cache: bool = False,
+    conditioning: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> np.ndarray:
     """使用两套 DiT 去噪并通过 VAE 解码，返回 [T, H, W, 3] 视频。
 
-    generator 的设备须与 pipeline 的执行设备一致。snapshot offload 需要无 offload hook 的 pipeline。
+    generator 的设备须与 pipeline 的执行设备一致。启用 DiT layerwise offload 后，
+    snapshot offload 只用于 text encoder 和 VAE。conditioning 可以复用同一 prompt 和
+    negative_prompt 的 encode_conditioning 输出。
     """
     assert pipe.transformer is not None and pipe.transformer_2 is not None
     assert pipe.config.boundary_ratio is not None and not pipe.config.expand_timesteps
@@ -69,16 +134,11 @@ def generate_video(
 
     device = generator.device
     dtype = pipe.transformer.dtype
-    with _use_component(pipe.text_encoder, device, snapshot_offload):
-        prompt_embeds, negative_prompt_embeds = pipe.encode_prompt(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            do_classifier_free_guidance=True,
-            max_sequence_length=512,
-            device=device,
+    if conditioning is None:
+        conditioning = encode_conditioning(
+            pipe, prompt, negative_prompt, device, snapshot_offload=snapshot_offload
         )
-    prompt_embeds = prompt_embeds.to(dtype)
-    negative_prompt_embeds = negative_prompt_embeds.to(dtype)
+    prompt_embeds, negative_prompt_embeds = conditioning
     latents = pipe.prepare_latents(
         batch_size=1,
         num_channels_latents=pipe.transformer.config.in_channels,
@@ -94,6 +154,7 @@ def generate_video(
     scheduler.set_timesteps(num_inference_steps, device=device)
     boundary = pipe.config.boundary_ratio * scheduler.config.num_train_timesteps
     active_model = None
+    text_kv = None
     with ExitStack() as expert:
         for t in pipe.progress_bar(scheduler.timesteps):
             model, guidance_scale = (
@@ -101,12 +162,23 @@ def generate_video(
             )
             if model is not active_model:
                 expert.close()
-                expert.enter_context(_use_component(model, device, snapshot_offload))
+                placement = (
+                    _use_layerwise_dit(model, device)
+                    if dit_layerwise_offload
+                    else _use_component(model, device, snapshot_offload)
+                )
+                expert.enter_context(placement)
+                if text_kv_cache:
+                    from .text_kv import cache_text_kv
+
+                    text_kv = expert.enter_context(cache_text_kv(model))
                 active_model = model
 
             latent_model_input = latents.to(dtype)
             timestep = t.expand(latents.shape[0])
             with model.cache_context("cond"):
+                if text_kv is not None:
+                    text_kv.select("cond")
                 noise_cond = model(
                     hidden_states=latent_model_input,
                     timestep=timestep,
@@ -114,6 +186,8 @@ def generate_video(
                     return_dict=False,
                 )[0]
             with model.cache_context("uncond"):
+                if text_kv is not None:
+                    text_kv.select("uncond")
                 noise_uncond = model(
                     hidden_states=latent_model_input,
                     timestep=timestep,

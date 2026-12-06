@@ -150,6 +150,30 @@ CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py mylws \
   "${common_args[@]}" --pin-offload --dit-resident
 ```
 
+#### 逐层预取与 DiT fusion
+
+`--dit-layerwise-offload` 通过 Diffusers group offload 逐个搬运 Wan block，独立 CUDA stream 预取下一层。搭配 `--pin-offload` 时，DiT block 的 CPU 权重固定在 pinned memory 中。Text encoder 和 VAE 继续使用 snapshot offload。[Diffusers group offload](https://huggingface.co/docs/diffusers/v0.37.0/en/optimization/memory#group-offloading)
+
+`--text-kv-cache` 在每路 CFG 第一次运行时计算各层的 text K/V，后续去噪步复用。切换 DiT 或退出请求时释放缓存。它可以与 layerwise offload 一起使用，首次投影在当前 block 上卡后执行。[SGLang 的 text K/V 复用](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/models/dits/wanvideo.py#L1470-L1519)
+
+`--fused-dit-ops` 启用 Triton kernels，合并 DiT 的 LayerNorm、modulation、residual 和 self-attention 的 Q/K RMSNorm 与 RoPE。`--fused-linear-gelu` 用 cuBLASLt epilogue 合并 FFN 的 input projection 和 GELU。`--vae-channels-last` 将 FP32 VAE 的 Conv3d 权重转成 `channels_last_3d`。[SGLang VAE layout](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/loader/component_loaders/vae_loader.py#L117-L185)
+
+`--dit-cudnn-sdpa` 搭配 `--fused-dit-ops` 使用。它只对 DiT self-attention 选择 cuDNN SDPA，直接使用 Q/K/V 的 transpose views。[SGLang 的 cuDNN SDPA](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/layers/attention/backends/sdpa.py#L94-L132)
+
+`--conditioning-cache` 在预热时编码两路 prompt，之后对同一 prompt 的正式样本复用 embeddings。SGLang `auto` 和 `resident-compile` 也会对重复 prompt 命中 conditioning cache。[SGLang conditioning cache](https://github.com/sgl-project/sglang/tree/v1.0.0/python/sglang/multimodal_gen/runtime/cache)
+
+在同一台 launcher 的 RTX PRO 5000 上，按 A14B 的 BF16 FFN 尺寸 `[7800, 5120] × [5120, 13824]` 微测，分开的 linear 和 GELU 为 10.36 ms，cuBLASLt epilogue 为 4.16 ms，输出 relative L2 error 为 0.405%。Fuse 后 GEMM 的 FP32 accumulator 直接进入 GELU，改变了 BF16 舍入点。[SGLang SM12.x 的 GELU dispatch](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/kernels/ops/diffusion/sites/fused_linear_gelu_site.py#L133-L140)
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
+python examples/sglang-wan/benchmark.py mylws \
+  "${common_args[@]}" --pin-offload --token-major --text-kv-cache \
+  --fused-dit-ops --dit-cudnn-sdpa --fused-linear-gelu --vae-channels-last --conditioning-cache \
+  --num-inference-steps 40
+```
+
+#### Weight placement 实测
+
 同一张 RTX PRO 5000 72 GB 上，使用上表的 832×480、17 帧、4 步配置。
 
 | mylws 配置 | 生成中位数（秒） | 峰值 allocated 显存（GiB） |
@@ -212,3 +236,25 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
 7,800 token、head dim 128 的 BF16 self-attention 单算子微测中，Torch SDPA 为 5.78 ms，cuDNN SDPA 为 5.20 ms。完整生成以表中数据为准。Dynamic batching 和 async output save 面向有多个请求排队的 serving，breakable CUDA graph 与 regional compile 使用不同执行路径。[SGLang 性能配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/performance-optimization.mdx)
 
 本次配置对照的 24 个 MP4 均通过校验。配置解析、attention 微测、原始计时和视频位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-05-opt-8b2882c6/sglang-config/`。
+
+### 逐层预取与 fusion 实测
+
+2026-12-06 在同一台 launcher 的 GPU 0 上继续测试 832×480、17 帧。每组预热 1 次，正式生成 3 次取中位数，计时包含 MP4 导出。所有 mylws 配置均使用 pinned weights 和 token-major layout。
+
+逐层预取单独开启时，4 步中位数为 21.85 秒，峰值 allocated 显存为 10.88 GiB，峰值 reserved 显存为 40.88 GiB。与 pinned snapshot 的 19.57 秒、27.62 GiB allocated 相比，这个配置减少 16.74 GiB 的 allocated 显存并增加 2.28 秒延迟。两段生成的 MP4 解码后逐像素一致。
+
+下表的 fusion 配置均开启 `--fused-dit-ops`、`--text-kv-cache`、`--vae-channels-last` 和 `--conditioning-cache`。Linear + GELU 配置使用 `expandable_segments:True`。SGLang 的 `auto` 和 `resident-compile` 同样在正式样本命中 conditioning cache。
+
+| mylws 配置 | 4 步中位数（秒） | 40 步中位数（秒） | 4 步峰值 allocated / reserved（GiB） |
+| --- | ---: | ---: | ---: |
+| Snapshot offload + fusion | 18.00 | 139.03 | 28.36 / 41.30 |
+| Layerwise offload + fusion | 19.85 | — | 8.42 / 48.53 |
+| Snapshot offload + fusion + linear GELU，Flash SDPA | 16.20 | — | 28.16 / 28.30 |
+| Snapshot offload + fusion + linear GELU，cuDNN SDPA | 16.08 | 120.88 | 28.16 / 28.40 |
+| 两套 DiT 常驻 + fusion + linear GELU，cuDNN SDPA | 15.02 | — | 61.76 / 62.96 |
+
+以 SGLang 单卡最快的 `resident-compile` 为对照，snapshot + cuDNN 在 4 步持平（16.08 对 16.23 秒），40 步耗时少 11.5%（120.88 对 136.57 秒）。40 步三次生成分别为 120.99、120.87、120.88 秒，峰值 reserved 显存为 28.32 GiB。两套 DiT 常驻进一步节省 4 步耗时 1.06 秒，峰值 reserved 显存增加 34.56 GiB。
+
+开启 DiT fusion 的 snapshot 和 layerwise 路径在 4 步下解码后逐像素一致。Fusion 和 SDPA backend 会改变浮点运算顺序和舍入。最快的 snapshot + cuDNN 配置与 Diffusers eager 的解码 RGB MAE 在 4 步和 40 步分别为 7.66/255 和 8.23/255。使用同一组随机 latent 单独比较 FP32 VAE 的两种 layout，RGB MAE 为 0.009/255。
+
+完整计时、微测日志和视频位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-06-layerwise-7a438e46/`。
