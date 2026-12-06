@@ -11,7 +11,12 @@ from diffusers.utils import export_to_video
 from sglang.multimodal_gen import DiffGenerator
 
 from diffusers_baseline import DEFAULT_PROMPT, load_pipeline
-from my_wan import enable_token_major_patches, generate_video
+from my_wan import (
+    enable_dit_layerwise_offload,
+    enable_token_major_patches,
+    encode_conditioning,
+    generate_video,
+)
 
 
 FLOW_SHIFT = 12.0
@@ -37,11 +42,20 @@ def verify_video(path, args):
 def measure(args, render):
     samples = []
     placement = "-resident" if args.dit_resident else ""
+    if args.dit_layerwise_offload:
+        placement = "-layerwise"
     weights = "-pinned" if args.pin_offload else ""
     layout = "-token-major" if args.token_major else ""
+    kv = "-text-kv" if args.text_kv_cache else ""
+    ops = "-fused-dit" if args.fused_dit_ops else ""
+    attention = "-cudnn" if args.dit_cudnn_sdpa else ""
+    gelu = "-fused-gelu" if args.fused_linear_gelu else ""
+    vae = "-vae-channels-last" if args.vae_channels_last else ""
+    text = "-conditioning-cache" if args.conditioning_cache else ""
+    prefix = f"{args.backend}-{args.gpus}gpu{placement}{weights}{layout}{kv}{ops}{attention}{gelu}{vae}{text}"
     for index in range(args.runs + 1):
         name = "warmup" if index == 0 else f"run-{index}"
-        path = args.output_dir / f"{args.backend}-{args.gpus}gpu{placement}{weights}{layout}-{name}.mp4"
+        path = args.output_dir / f"{prefix}-{name}.mp4"
         start = perf_counter()
         render(path)
         seconds = perf_counter() - start
@@ -61,9 +75,19 @@ def benchmark_diffusers(args, sampling):
     pipe.set_progress_bar_config(disable=True)
     if args.token_major:
         enable_token_major_patches(pipe)
+    if args.fused_dit_ops:
+        from my_wan.dit_kernels import enable_fused_dit_ops
+
+        enable_fused_dit_ops(pipe, cudnn_sdpa=args.dit_cudnn_sdpa)
+    if args.fused_linear_gelu:
+        from my_wan.dit_kernels import enable_fused_linear_gelu
+
+        enable_fused_linear_gelu(pipe)
+    if args.vae_channels_last:
+        torch.nn.utils.convert_conv3d_weight_memory_format(pipe.vae, torch.channels_last_3d)
     if args.pin_offload:
         components = [pipe.text_encoder, pipe.vae]
-        if not args.dit_resident:
+        if not args.dit_resident and not args.dit_layerwise_offload:
             components.extend((pipe.transformer, pipe.transformer_2))
         for component in components:
             for weight in component.parameters():
@@ -71,15 +95,27 @@ def benchmark_diffusers(args, sampling):
     if args.dit_resident:
         pipe.transformer.to(device, non_blocking=True)
         pipe.transformer_2.to(device, non_blocking=True)
+    if args.dit_layerwise_offload:
+        enable_dit_layerwise_offload(pipe, device, pin_weights=args.pin_offload)
     torch.cuda.synchronize(device)
     print(f"load_seconds={perf_counter() - start:.3f}", flush=True)
+    conditioning = None
 
     def render(path):
+        nonlocal conditioning
+        if args.conditioning_cache and conditioning is None:
+            conditioning = encode_conditioning(
+                pipe, sampling["prompt"], sampling["negative_prompt"], device,
+                snapshot_offload=snapshot_offload,
+            )
         frames = generate_video(
             pipe,
             **sampling,
             generator=torch.Generator(device=device).manual_seed(args.seed),
             snapshot_offload=snapshot_offload,
+            dit_layerwise_offload=args.dit_layerwise_offload,
+            text_kv_cache=args.text_kv_cache,
+            conditioning=conditioning,
         )
         torch.cuda.synchronize(device)
         assert frames.shape == (args.num_frames, args.height, args.width, 3), frames.shape
@@ -173,9 +209,19 @@ def main():
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--gpus", type=int, choices=(1, 8), default=1)
-    parser.add_argument("--dit-resident", action="store_true", help="Keep both DiTs on GPU.")
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--dit-resident", action="store_true", help="Keep both DiTs on GPU.")
+    placement.add_argument(
+        "--dit-layerwise-offload", action="store_true", help="Prefetch DiT blocks from CPU."
+    )
     parser.add_argument("--pin-offload", action="store_true", help="Pin offloaded CPU weights.")
     parser.add_argument("--token-major", action="store_true", help="Use contiguous DiT patch tokens.")
+    parser.add_argument("--text-kv-cache", action="store_true", help="Reuse text K/V within each request.")
+    parser.add_argument("--conditioning-cache", action="store_true", help="Reuse the prompt encoding across runs.")
+    parser.add_argument("--fused-dit-ops", action="store_true", help="Use fused DiT pointwise operations.")
+    parser.add_argument("--dit-cudnn-sdpa", action="store_true", help="Use cuDNN SDPA with fused DiT self-attention.")
+    parser.add_argument("--fused-linear-gelu", action="store_true", help="Use the fused DiT FFN linear and GELU.")
+    parser.add_argument("--vae-channels-last", action="store_true", help="Use channels-last Conv3d weights in VAE.")
     parser.add_argument(
         "--sglang-profile", choices=("reference", "auto", "resident", "resident-compile"),
         default="reference", help="Select the SGLang runtime configuration.",
@@ -190,8 +236,15 @@ def main():
     assert args.runs > 0
     assert args.backend == "sglang" or args.gpus == 1
     assert not args.dit_resident or args.backend != "diffusers"
+    assert not args.dit_layerwise_offload or args.backend == "mylws"
     assert not args.pin_offload or args.backend == "mylws"
     assert not args.token_major or args.backend == "mylws"
+    assert not args.text_kv_cache or args.backend == "mylws"
+    assert not args.conditioning_cache or args.backend == "mylws"
+    assert not args.fused_dit_ops or args.backend == "mylws"
+    assert not args.dit_cudnn_sdpa or args.fused_dit_ops
+    assert not args.fused_linear_gelu or args.backend == "mylws"
+    assert not args.vae_channels_last or args.backend == "mylws"
     if args.sglang_profile != "reference":
         assert args.backend == "sglang" and args.gpus == 1 and not args.dit_resident
         args.dit_resident = args.sglang_profile in ("resident", "resident-compile")
@@ -212,8 +265,14 @@ def main():
     print(
         f"{args.backend} gpus={args.gpus} {args.width}x{args.height} "
         f"frames={args.num_frames} steps={args.num_inference_steps} seed={args.seed} "
-        f"dit_resident={args.dit_resident or args.gpus == 8} pin_offload={args.pin_offload} "
-        f"token_major={args.token_major} sglang_profile={args.sglang_profile}",
+        f"dit_resident={args.dit_resident or args.gpus == 8} "
+        f"dit_layerwise_offload={args.dit_layerwise_offload} pin_offload={args.pin_offload} "
+        f"token_major={args.token_major} text_kv_cache={args.text_kv_cache} "
+        f"conditioning_cache={args.conditioning_cache} "
+        f"fused_dit_ops={args.fused_dit_ops} dit_cudnn_sdpa={args.dit_cudnn_sdpa} "
+        f"fused_linear_gelu={args.fused_linear_gelu} "
+        f"vae_channels_last={args.vae_channels_last} "
+        f"sglang_profile={args.sglang_profile}",
         flush=True,
     )
     if args.backend == "sglang":
