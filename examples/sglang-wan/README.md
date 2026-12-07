@@ -104,23 +104,39 @@ ffprobe -v error -select_streams v:0 -count_frames \
 
 ## 速度对照
 
-依次运行两个 backend，单卡对照使用同一张 GPU、同一 DFS checkpoint、BF16 DiT 和 text encoder、FP32 VAE。两边使用相同的 prompt、尺寸、帧数、步数、seed、CFG 和 `flow_shift=12`。两个 UniPC 实现的 sigma 序列略有差异，但 high-noise 和 low-noise DiT 的步数相同，4 步为 3+1，40 步为 26+14。单卡均使用 component offload，SGLang 的 8 卡配置单独报告。
+### 测试参数
 
-`benchmark.py` 先预热 1 次，再跑 3 次取中位数。每次从提交生成到 MP4 写完计时，模型加载单列。两边都使用 x264 `medium` preset，计时结束后用 `ffprobe` 核对实际 MP4 的编码、分辨率、帧数和帧率。SGLang 关闭跨请求 conditioning cache。默认小样本为 832×480、17 帧、4 步，完整尺寸可给两边都追加 `--width 1280 --height 720 --num-frames 81 --num-inference-steps 40`。
+单卡对照和下文消融均在一张 RTX PRO 5000 Blackwell 72 GB 上运行，使用 PyTorch 2.14.1+cu130、Diffusers 0.37.0、SGLang 1.0.0 和 NVIDIA driver 580.105.08。单卡 `TP=SP=CFG parallel=1`。SGLang 的 8 卡配置使用单机 `TP4 × CFG2`、`SP1`，单独报告。
+
+| 参数 | 设置 |
+| --- | --- |
+| Checkpoint | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`，各 backend 读取同一份权重 |
+| 精度 | BF16 DiT 和 text encoder，FP32 VAE |
+| 输出 | 每次生成一段 832×480、17 帧、16 fps 的 H.264 MP4。DiT 序列为 `5 × 30 × 52 = 7,800` 个 video tokens |
+| Prompt 和 seed | `A red tram moves through a quiet street at dusk.`，negative prompt 为空，CUDA generator 的 seed 为 `42` |
+| Scheduler | UniPC，`flow_shift=12.0`。两个 backend 的 sigma 序列略有差异 |
+| 去噪步数 | Checkpoint 的 `boundary_ratio=0.875`。4 步为 high-noise 3 步、low-noise 1 步，40 步为 high-noise 26 步、low-noise 14 步 |
+| CFG | 每步分别运行 cond 和 uncond。High-noise 的 guidance scale 为 `4.0`，low-noise 为 `3.0` |
+| Conditioning cache | Diffusers baseline 和 SGLang `reference` 逐次编码。SGLang 其他 profile 和开启 `--conditioning-cache` 的 mylws 在正式样本复用同一 prompt 的编码 |
+
+`benchmark.py` 先预热 1 次，再串行跑 3 次取中位数。计时包含生成和 x264 `medium` preset 的 MP4 导出。模型加载单独计时，`ffprobe` 在计时结束后核对编码、分辨率、帧数和帧率。命令默认跑 4 步。测试 40 步时追加 `--num-inference-steps 40`。测试 720p 视频时使用 `--width 1280 --height 720 --num-frames 81 --num-inference-steps 40`。文件名按 backend 和优化开关生成，每种分辨率、帧数、步数或 seed 使用独立的 `--output-dir`。
 
 ```bash
 source /opt/venvs/mylws-sglang-wan-100/bin/activate
 model_path="${MY_DFS:?}/hf-hub/Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 mkdir -p outputs
 run_dir="$(mktemp -d "$PWD/outputs/sglang-wan-compare.XXXXXX")"
-common_args=(--model-path "$model_path" --output-dir "$run_dir")
+common_args=(--model-path "$model_path" \
+  --width 832 --height 480 --num-frames 17 --seed 42 --runs 3)
 export PYTHONPATH=src HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export SGLANG_CACHE_DIT_ENABLED=false
 
-CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py diffusers "${common_args[@]}"
-CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py sglang "${common_args[@]}"
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py diffusers "${common_args[@]}" \
+  --output-dir "$run_dir/4-steps"
+CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py sglang "${common_args[@]}" \
+  --output-dir "$run_dir/4-steps"
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python examples/sglang-wan/benchmark.py sglang \
-  --gpus 8 "${common_args[@]}"
+  --gpus 8 "${common_args[@]}" --output-dir "$run_dir/4-steps"
 ```
 
 ### Gemini launcher 实测
@@ -139,26 +155,26 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python examples/sglang-wan/benchmark.py sgl
 
 `mylws` backend 使用 snapshot offload。CPU 保留原始权重的 storage，text encoder、当前 DiT 和 VAE 分阶段上卡。阶段结束时释放 GPU 权重并恢复 CPU storage，GPU 上的 live buffers 正常搬回 CPU。[SGLang snapshot offload](https://github.com/sgl-project/sglang/pull/38535)
 
-`--pin-offload` 在加载时把 offloaded weights 放入 pinned memory，完整模型的权重约占 64 GiB pinned host RAM。加 `--dit-resident` 时，两套 DiT 都驻留在 GPU，只有 text encoder 和 VAE 使用 snapshot offload。
+`--pin-offload` 在加载时把 offloaded weights 固定在 pinned memory 中，加快后续 H2D。完整模型的权重约占 64 GiB pinned host RAM。`--dit-resident` 将两套 DiT 一次加载到 GPU，省去每次生成的 DiT H2D，text encoder 和 VAE 使用 snapshot offload。
 
 `--token-major` 把 `patch_embedding` 的输出整理成 `channels_last_3d`，使后续 block 收到连续的 `[B, S, D]`，减少 LayerNorm 前的 layout copy。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py mylws \
-  "${common_args[@]}" --pin-offload --token-major
+  "${common_args[@]}" --output-dir "$run_dir/4-steps" --pin-offload --token-major
 CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py mylws \
-  "${common_args[@]}" --pin-offload --dit-resident
+  "${common_args[@]}" --output-dir "$run_dir/4-steps" --pin-offload --dit-resident
 ```
 
 #### 逐层预取与 DiT fusion
 
-`--dit-layerwise-offload` 通过 Diffusers group offload 逐个搬运 Wan block，独立 CUDA stream 预取下一层。搭配 `--pin-offload` 时，DiT block 的 CPU 权重固定在 pinned memory 中。Text encoder 和 VAE 继续使用 snapshot offload。[Diffusers group offload](https://huggingface.co/docs/diffusers/v0.37.0/en/optimization/memory#group-offloading)
+`--dit-layerwise-offload` 对两套 DiT 调用 Diffusers `enable_group_offload`，配置 `offload_type="block_level"`、`num_blocks_per_group=1` 和 `use_stream=True`。计算当前 Wan block 时，用独立 CUDA stream 预取下一层。搭配 `--pin-offload` 时，DiT block 的 CPU 权重固定在 pinned memory 中。Text encoder 和 VAE 继续使用 snapshot offload。[Diffusers group offload](https://huggingface.co/docs/diffusers/v0.37.0/en/optimization/memory#group-offloading)
 
-`--text-kv-cache` 在每路 CFG 第一次运行时计算各层的 text K/V，后续去噪步复用。切换 DiT 或退出请求时释放缓存。它可以与 layerwise offload 一起使用，首次投影在当前 block 上卡后执行。[SGLang 的 text K/V 复用](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/models/dits/wanvideo.py#L1470-L1519)
+`--text-kv-cache` 在每路 CFG 第一次运行时计算各层 cross-attention 的 text K/V，后续去噪步复用，省去重复的 text K/V projection 和 K RMSNorm。切换 DiT 或退出请求时释放缓存。它可以与 layerwise offload 一起使用，首次投影在当前 block 上卡后执行。[SGLang 的 text K/V 复用](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/models/dits/wanvideo.py#L1470-L1519)
 
-`--fused-dit-ops` 启用 Triton kernels，合并 DiT 的 LayerNorm、modulation、residual 和 self-attention 的 Q/K RMSNorm 与 RoPE。`--fused-linear-gelu` 用 cuBLASLt epilogue 合并 FFN 的 input projection 和 GELU。`--vae-channels-last` 将 FP32 VAE 的 Conv3d 权重转成 `channels_last_3d`。[SGLang VAE layout](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/loader/component_loaders/vae_loader.py#L117-L185)
+`--fused-dit-ops` 启用 Triton kernels，合并 DiT 的 LayerNorm、modulation、residual 和 self-attention 的 Q/K RMSNorm 与 RoPE，减少 kernel launch 和中间 activation 读写。`--fused-linear-gelu` 用 cuBLASLt epilogue 合并 FFN 的 input projection 和 GELU，省去一次中间结果写回。`--vae-channels-last` 将 FP32 VAE 的 Conv3d 权重转成 `channels_last_3d`，让 cuDNN 使用适合该 layout 的卷积 kernel。[SGLang VAE layout](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/loader/component_loaders/vae_loader.py#L117-L185)
 
-`--dit-cudnn-sdpa` 搭配 `--fused-dit-ops` 使用。它只对 DiT self-attention 选择 cuDNN SDPA，直接使用 Q/K/V 的 transpose views。[SGLang 的 cuDNN SDPA](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/layers/attention/backends/sdpa.py#L94-L132)
+`--dit-cudnn-sdpa` 搭配 `--fused-dit-ops` 使用。它只对 DiT self-attention 选择 cuDNN SDPA，直接使用 Q/K/V 的 transpose views。A14B T2V 这条路径使用 `attn_mask=None`。[SGLang 的 cuDNN SDPA](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/multimodal_gen/runtime/layers/attention/backends/sdpa.py#L94-L132)
 
 `--conditioning-cache` 在预热时编码两路 prompt，之后对同一 prompt 的正式样本复用 embeddings。SGLang `auto` 和 `resident-compile` 也会对重复 prompt 命中 conditioning cache。[SGLang conditioning cache](https://github.com/sgl-project/sglang/tree/v1.0.0/python/sglang/multimodal_gen/runtime/cache)
 
@@ -167,7 +183,7 @@ CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py mylws \
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
 python examples/sglang-wan/benchmark.py mylws \
-  "${common_args[@]}" --pin-offload --token-major --text-kv-cache \
+  "${common_args[@]}" --output-dir "$run_dir/40-steps" --pin-offload --token-major --text-kv-cache \
   --fused-dit-ops --dit-cudnn-sdpa --fused-linear-gelu --vae-channels-last --conditioning-cache \
   --num-inference-steps 40
 ```
@@ -176,12 +192,12 @@ python examples/sglang-wan/benchmark.py mylws \
 
 同一张 RTX PRO 5000 72 GB 上，使用上表的 832×480、17 帧、4 步配置。
 
-| mylws 配置 | 生成中位数（秒） | 峰值 allocated 显存（GiB） |
-| --- | ---: | ---: |
-| Snapshot offload | 27.88 | 27.62 |
-| Pinned snapshot offload | 20.56 | 27.62 |
-| Pinned snapshot offload + token-major layout | 19.57 | 27.62 |
-| 两套 DiT 常驻，text encoder 和 VAE 使用 pinned snapshot | 19.36 | 64.35 |
+| mylws 配置 | 4 步中位数（秒） | 峰值 allocated 显存（GiB） | 对照与耗时变化 |
+| --- | ---: | ---: | --- |
+| Snapshot offload | 27.88 | 27.62 | Diffusers 的 model CPU offload 为 71.81 秒，节省 43.93 秒（61.2%） |
+| Pinned snapshot offload | 20.56 | 27.62 | 相对 snapshot 节省 7.32 秒（26.3%） |
+| Pinned snapshot offload + token-major layout | 19.57 | 27.62 | 相对 pinned snapshot 节省 0.99 秒（4.8%） |
+| 两套 DiT 常驻，text encoder 和 VAE 使用 pinned snapshot | 19.36 | 64.35 | 相对 pinned snapshot 节省 1.20 秒（5.8%） |
 
 同卡的原始 Diffusers 为 71.81 秒，SGLang component offload 为 18.87 秒。原始 Diffusers 的一次 75.33 秒 trace 中，两套 DiT 权重的 D2H 共约 34.74 秒，所有组件的 H2D 共约 7.04 秒。三组 mylws 各取一个 MP4，解码后均与原始 Diffusers 逐像素一致。
 
@@ -210,7 +226,7 @@ mylws 的两组峰值 allocated 显存为 27.62–27.63 GiB，12 个 MP4 均通�
 | `resident` | 两套 DiT 常驻，text encoder 和 VAE 使用 snapshot offload | cuDNN SDPA | 开启 |
 | `resident-compile` | 与 `resident` 相同，并启用 DiT regional compile 和 VAE compile | cuDNN SDPA | 开启 |
 
-三组使用 `quality=lossless`、BF16 DiT 和 FP32 VAE。默认会按适用条件使用 packed QKV、Wan VAE 的 `channels_last_3d` 和其他 native fusion。Conditioning cache 在同一 prompt 再次请求时复用编码。FP8、稀疏 attention、Cache-DiT 和 CFG Gate 会改变计算，属于另一类对照。[SGLang 优化与 quality 配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/performance-optimization.mdx)
+各 profile 使用 `quality=lossless`、BF16 DiT 和 FP32 VAE。默认会按适用条件使用 packed QKV、Wan VAE 的 `channels_last_3d` 和其他 native fusion。Conditioning cache 在同一 prompt 再次请求时复用编码。FP8、稀疏 attention、Cache-DiT 和 CFG Gate 会改变计算，属于另一类对照。[SGLang 优化与 quality 配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/performance-optimization.mdx)
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python examples/sglang-wan/benchmark.py sglang \
@@ -231,7 +247,7 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
 | `resident` | 16.98 | 144.98 | 69.26 |
 | `resident-compile` | 16.23 | 136.57 | 69.87 |
 
-这组单卡 workload 优先用 `auto`。`resident-compile` 对 4 步和 40 步分别省 0.13 秒和 2.18 秒，正式样本的 reserved 显存增加约 54.64 GiB。该编译配置在 72 GB 卡上使用 `expandable_segments`，4 步预热耗时 68.49 秒。
+这组单卡 workload 优先用 `auto`。`resident-compile` 对 4 步和 40 步分别省约 0.14 秒和 2.18 秒，正式样本的 reserved 显存增加约 54.64 GiB。该编译配置在 72 GB 卡上使用 `expandable_segments`，4 步预热耗时 68.49 秒。
 
 7,800 token、head dim 128 的 BF16 self-attention 单算子微测中，Torch SDPA 为 5.78 ms，cuDNN SDPA 为 5.20 ms。完整生成以表中数据为准。Dynamic batching 和 async output save 面向有多个请求排队的 serving，breakable CUDA graph 与 regional compile 使用不同执行路径。[SGLang 性能配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/performance-optimization.mdx)
 
@@ -243,7 +259,7 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
 
 逐层预取单独开启时，4 步中位数为 21.85 秒，峰值 allocated 显存为 10.88 GiB，峰值 reserved 显存为 40.88 GiB。与 pinned snapshot 的 19.57 秒、27.62 GiB allocated 相比，这个配置减少 16.74 GiB 的 allocated 显存并增加 2.28 秒延迟。两段生成的 MP4 解码后逐像素一致。
 
-下表的 fusion 配置均开启 `--fused-dit-ops`、`--text-kv-cache`、`--vae-channels-last` 和 `--conditioning-cache`。Linear + GELU 配置使用 `expandable_segments:True`。SGLang 的 `auto` 和 `resident-compile` 同样在正式样本命中 conditioning cache。
+下表的 fusion 配置均开启 `--fused-dit-ops`、`--text-kv-cache`、`--vae-channels-last` 和 `--conditioning-cache`。Linear + GELU 配置使用 `expandable_segments:True`。SGLang 的 `auto` 和 `resident-compile` 同样在正式样本命中 conditioning cache。下表各行比较完整配置，单项收益见后面的消融。
 
 | mylws 配置 | 4 步中位数（秒） | 40 步中位数（秒） | 4 步峰值 allocated / reserved（GiB） |
 | --- | ---: | ---: | ---: |
@@ -258,3 +274,19 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
 开启 DiT fusion 的 snapshot 和 layerwise 路径在 4 步下解码后逐像素一致。Fusion 和 SDPA backend 会改变浮点运算顺序和舍入。最快的 snapshot + cuDNN 配置与 Diffusers eager 的解码 RGB MAE 在 4 步和 40 步分别为 7.66/255 和 8.23/255。使用同一组随机 latent 单独比较 FP32 VAE 的两种 layout，RGB MAE 为 0.009/255。
 
 完整计时、微测日志和视频位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-06-layerwise-7a438e46/`。
+
+### 4 步逐项消融
+
+2026-12-07 在同一张 GPU 上使用测试参数表中的 832×480、17 帧、4 步配置，固定 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`。复用一次加载的 checkpoint，从 `--pin-offload --token-major` 开始逐行累加开关。每组各预热 1 次，再测 3 次端到端耗时。相邻两行的变化是该开关在当前组合下的收益。
+
+| 累加的配置或开关 | 4 步中位数（秒） | 相对上一行的耗时变化 |
+| --- | ---: | ---: |
+| Pinned snapshot + token-major | 19.597 | — |
+| `--text-kv-cache` | 19.419 | −0.18 秒（−0.9%） |
+| `--conditioning-cache` | 19.101 | −0.32 秒（−1.6%） |
+| `--vae-channels-last` | 20.596 | +1.50 秒（+7.8%） |
+| `--fused-dit-ops` | 17.920 | −2.68 秒（−13.0%） |
+| `--fused-linear-gelu` | 16.174 | −1.75 秒（−9.7%） |
+| `--dit-cudnn-sdpa` | 16.078 | −0.10 秒（−0.6%） |
+
+这轮消融的 28 个 MP4 均通过 `ffprobe` 校验。完整配置相对本轮对照节省 3.52 秒（18.0%）。40 步数据见上一节的完整配置对照。消融日志和视频位于 `$MY_DFS/work/mylws/outputs/sglang-wan/2026-12-07-ablation-f5d9ede0/`。
