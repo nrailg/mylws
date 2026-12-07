@@ -26,3 +26,4 @@ Lightweight implementations and examples for personal learning.
 - [Langfuse quickstart](examples/langfuse/README.md): Trace a recursive tree of questions and generated answers.
 - [Voice questions about an image](examples/vision_voice/README.md) connects Whisper, Qwen3-VL, and Qwen3-TTS through Gradio.
 - [Wan2.2-T2V-A14B](examples/sglang-wan/README.md) generates MP4 with a minimal Diffusers pipeline and serves the same checkpoint with SGLang.
+- [vLLM-Omni Wan2.2 serving](examples/vllm-omni-wan-serve/README.md) sends video requests through a round-robin router to independent Wan2.2 servers.
