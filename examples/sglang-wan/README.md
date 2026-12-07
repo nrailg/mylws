@@ -104,23 +104,25 @@ ffprobe -v error -select_streams v:0 -count_frames \
 
 ## 单卡跑分
 
-**mylws 4 步 16.08 秒、40 步 120.88 秒。** 同卡 SGLang `resident-compile` 为 16.23 / 136.57 秒，`auto` 为 16.37 / 138.75 秒。
-
-### 每个 feature 省多少
-
-| Feature | 做了什么 | 4 步耗时（秒） | 省下 |
-| --- | --- | ---: | ---: |
-| Snapshot offload（`mylws`） | 保留 CPU 权重，按阶段上卡 | 71.81 → 27.88 | **43.93 秒** |
-| `--pin-offload` | 用 pinned memory 加快权重 H2D | 27.88 → 20.56 | **7.32 秒** |
-| `--token-major` | 让 DiT 的 token layout 连续 | 20.56 → 19.57 | **0.99 秒** |
-| `--text-kv-cache` | 在单个请求内复用 cross-attention 的 text K/V | 19.597 → 19.419 | **0.18 秒** |
-| `--conditioning-cache` | 跨请求复用相同 prompt 的编码 | 19.419 → 19.101 | **0.32 秒** |
-| `--vae-channels-last` | 将 VAE 的 Conv3d 权重转成 `channels_last_3d` | 19.101 → 20.596 | **慢 1.50 秒** |
-| `--fused-dit-ops` | 融合 LayerNorm、modulation、residual、Q/K RMSNorm 和 RoPE | 20.596 → 17.920 | **2.68 秒** |
-| `--fused-linear-gelu` | 融合 FFN input projection 和 GELU | 17.920 → 16.174 | **1.75 秒** |
-| `--dit-cudnn-sdpa` | 将 fused DiT 的 self-attention 从 Flash 切到 cuDNN | 16.174 → 16.078 | **0.10 秒** |
-| `--dit-resident` | 在 16.08 秒的配置上让两套 DiT 常驻 | 16.08 → 15.02 | **1.06 秒** |
-| `--dit-layerwise-offload` | 用 Diffusers group offload 逐层预取 DiT | 19.57 → 21.85 | **慢 2.28 秒** |
+| Feature / 配置 | 做了什么 | 4 步（秒） | 4 步省下 | 40 步（秒） |
+| --- | --- | ---: | ---: | ---: |
+| Snapshot offload（`mylws`） | 保留 CPU 权重，按阶段上卡 | 71.81 → 27.88 | **43.93 秒** | — |
+| `--pin-offload` | 用 pinned memory 加快权重 H2D | 27.88 → 20.56 | **7.32 秒** | — |
+| `--token-major` | 让 DiT 的 token layout 连续 | 20.56 → 19.57 | **0.99 秒** | 175.38 → 165.88 |
+| `--text-kv-cache` | 在单个请求内复用 cross-attention 的 text K/V | 19.597 → 19.419 | **0.18 秒** | — |
+| `--conditioning-cache` | 跨请求复用相同 prompt 的编码 | 19.419 → 19.101 | **0.32 秒** | — |
+| `--vae-channels-last` | 将 VAE 的 Conv3d 权重转成 `channels_last_3d` | 19.101 → 20.596 | **慢 1.50 秒** | — |
+| `--fused-dit-ops` | 融合 LayerNorm、modulation、residual、Q/K RMSNorm 和 RoPE | 20.596 → 17.920 | **2.68 秒** | — |
+| `--fused-linear-gelu` | 融合 FFN input projection 和 GELU | 17.920 → 16.174 | **1.75 秒** | — |
+| `--dit-cudnn-sdpa` | 将 fused DiT 的 self-attention 从 Flash 切到 cuDNN | 16.174 → 16.078 | **0.10 秒** | — |
+| `--dit-resident` | 在完整配置上让两套 DiT 常驻 | 16.08 → 15.02 | **1.06 秒** | — |
+| `--dit-layerwise-offload` | 用 Diffusers group offload 逐层预取 DiT | 19.57 → 21.85 | **慢 2.28 秒** | — |
+| Diffusers baseline | Model CPU offload | 71.81 | — | — |
+| **mylws 完整配置** | 下方复现命令 | **16.08** | — | **120.88** |
+| SGLang `reference` | Component offload | 18.87 | — | 139.45 |
+| SGLang `auto` | Layerwise offload | 16.37 | — | 138.75 |
+| SGLang `resident` | DiT 常驻 + cuDNN | 16.98 | — | 144.98 |
+| SGLang `resident-compile` | DiT 常驻 + regional DiT compile 和 VAE compile | 16.23 | — | 136.57 |
 
 Text K/V 到 cuDNN 是同一轮逐项累加，起点复测为 19.60 秒。常驻和逐层预取是独立的权重放置对照。常驻把峰值 reserved 显存从 28.40 GiB 增至 62.96 GiB，逐层预取把峰值 allocated 显存从 27.62 GiB 降至 10.88 GiB。Token-major 在 40 步对照里省了 9.50 秒。
 
@@ -128,7 +130,7 @@ Text K/V 到 cuDNN 是同一轮逐项累加，起点复测为 19.60 秒。常驻
 
 单张 RTX PRO 5000 72 GB，832×480、17 帧、16 fps，seed 42。使用同一 Wan2.2-T2V-A14B-Diffusers checkpoint，BF16 DiT 和 text encoder、FP32 VAE、UniPC `flow_shift=12`、high/low-noise CFG `4.0/3.0`。默认 prompt 为 `A red tram moves through a quiet street at dusk.`，negative prompt 为空。
 
-预热 1 次，跑 3 次取中位数，包含 MP4 导出。两组在正式采样复用 prompt 编码。使用 PyTorch 2.14.1+cu130、Diffusers 0.37.0、SGLang 1.0.0。Fusion 和 attention backend 会改变浮点舍入，视频均通过 `ffprobe` 校验。
+预热 1 次，跑 3 次取中位数，包含 MP4 导出。mylws 完整配置和 SGLang `resident-compile` 在正式采样复用 prompt 编码。使用 PyTorch 2.14.1+cu130、Diffusers 0.37.0、SGLang 1.0.0。Fusion 和 attention backend 会改变浮点舍入，视频均通过 `ffprobe` 校验。
 
 ```bash
 source /opt/venvs/mylws-sglang-wan-100/bin/activate
