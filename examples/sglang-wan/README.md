@@ -116,15 +116,22 @@ ffprobe -v error -select_streams v:0 -count_frames \
 | `--fused-linear-gelu` | 融合 FFN input projection 和 GELU | 17.920 → 16.174 | **1.75 秒** | — |
 | `--dit-cudnn-sdpa` | 将 fused DiT 的 self-attention 从 Flash 切到 cuDNN | 16.174 → 16.078 | **0.10 秒** | — |
 | `--dit-resident` | 在完整配置上让两套 DiT 常驻 | 16.08 → 15.02 | **1.06 秒** | — |
-| `--dit-layerwise-offload` | 用 Diffusers group offload 逐层预取 DiT | 19.57 → 21.85 | **慢 2.28 秒** | — |
+| Diffusers group offload（早期） | 在 token-major 配置上逐层预取 DiT | 19.57 → 21.85 | **慢 2.28 秒** | — |
 | Diffusers baseline | Model CPU offload | 71.81 | — | — |
 | **mylws 完整配置** | 下方复现命令 | **16.08** | — | **120.88** |
 | SGLang `reference` | Component offload | 18.87 | — | 139.45 |
 | SGLang `auto` | Layerwise offload | 16.37 | — | 138.75 |
 | SGLang `resident` | DiT 常驻 + cuDNN | 16.98 | — | 144.98 |
 | SGLang `resident-compile` | DiT 常驻 + regional DiT compile 和 VAE compile | 16.23 | — | 136.57 |
+| SGLang `resident`（权重对照） | Torch SDPA，两套 DiT 常驻 | 15.06 | — | 144.15 |
+| SGLang `layerwise-offload`（权重对照） | Torch SDPA，DiT 逐层预取 | 14.37 | 0.69 秒 | 136.97 |
+| **mylws `--dit-layerwise-offload`** | 用 SGLang manager 替换 Diffusers group offload | **13.35** | **3.12 秒** | **117.59** |
 
-Text K/V 到 cuDNN 是同一轮逐项累加，起点复测为 19.60 秒。常驻和逐层预取是独立的权重放置对照。常驻把峰值 reserved 显存从 28.40 GiB 增至 62.96 GiB，逐层预取把峰值 allocated 显存从 27.62 GiB 降至 10.88 GiB。Token-major 在 40 步对照里省了 9.50 秒。
+Text K/V 到 cuDNN 是同一轮逐项累加，起点复测为 19.60 秒。常驻把峰值 reserved 显存从 28.40 GiB 增至 62.96 GiB。早期的 Diffusers group offload 把峰值 allocated 显存从 27.62 GiB 降至 10.88 GiB。Token-major 在 40 步对照里省了 9.50 秒。
+
+`--dit-layerwise-offload` 使用 SGLang 1.0.0 的 manager。它按 block 和 dtype 打包权重，用独立 copy stream 预取 2 层，计算 stream 通过 CUDA event 等待当前 block。保持其余优化配置一致，单卡 4 步只替换 manager 从 16.51 秒降至 13.39 秒。 [权重打包](https://github.com/sgl-project/sglang/pull/16081) · [CUDA event 预取](https://github.com/sgl-project/sglang/pull/17693)
+
+SGLang 权重对照用 launcher 的 GPU 0，mylws 逐层预取用同一台的 GPU 4。在 GPU 4 上复测，SGLang 逐层预取的 4 步中位数为 14.24 秒。GPU 6 上同步计时测得 SGLang 4 步去噪常驻为 14.47 秒，逐层预取为 13.76 秒，VAE 解码均约 0.50 秒。mylws 的 4 步和 40 步峰值 allocated 显存均为 11.85 GiB。 [SGLang 同步计时](https://github.com/sgl-project/sglang/pull/34124)
 
 ### 复现
 
@@ -148,5 +155,7 @@ python examples/sglang-wan/benchmark.py mylws "${common_args[@]}" \
   --fused-dit-ops --fused-linear-gelu --dit-cudnn-sdpa
 python examples/sglang-wan/benchmark.py sglang "${common_args[@]}" --sglang-profile resident-compile
 ```
+
+复现 mylws 逐层预取时，在上面的 mylws 命令里将 `--vae-channels-last` 换成 `--dit-layerwise-offload`。原生 SGLang 权重放置对照固定 Torch SDPA、conditioning cache、text encoder 和 VAE 的 snapshot offload，关闭 compile。Layerwise 使用 2 层预取，常驻 block 数为 0。对照脚本和日志在 `2026-12-07-layerwise-parity-215d157c/`。
 
 原始日志在 `$MY_DFS/work/mylws/outputs/sglang-wan/` 下。权重与 SGLang 对照见 `2026-12-05-opt-8b2882c6/`，40 步完整配置见 `2026-12-06-layerwise-7a438e46/gelu.log`，逐项消融见 `2026-12-07-ablation-f5d9ede0/ablation.log`。

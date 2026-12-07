@@ -13,39 +13,39 @@ from diffusers import WanPipeline
 def enable_dit_layerwise_offload(
     pipe: WanPipeline, device: torch.device, *, pin_weights: bool = True
 ) -> None:
-    """两套 DiT 按 block 上卡，在独立 CUDA stream 预取下一层。"""
+    """为未启用 Accelerate offload 的两套 DiT 安装 SGLang layerwise manager。"""
+    models = (pipe.transformer, pipe.transformer_2)
+    for model in models:
+        if hasattr(model, "_mylws_layerwise_offload") or hasattr(model, "_hf_hook"):
+            raise ValueError("DiT layerwise offload requires models without offload hooks")
+
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        LayerwiseOffloadManager,
+    )
+
     with torch.cuda.device(device):
-        for model in (pipe.transformer, pipe.transformer_2):
-            model.enable_group_offload(
-                onload_device=device,
-                offload_device=torch.device("cpu"),
-                offload_type="block_level",
-                num_blocks_per_group=1,
-                use_stream=True,
-                record_stream=True,
-                low_cpu_mem_usage=not pin_weights,
+        for model in models:
+            manager = LayerwiseOffloadManager(
+                model=model,
+                layers_attr_str="blocks",
+                num_layers=len(model.blocks),
+                enabled=True,
+                pin_cpu_memory=pin_weights,
+                prefetch_size=2,
             )
+            # 初始化会预取开头的 blocks，等 expert 实际执行时再上卡。
+            manager.release_after_use()
+            model._mylws_layerwise_offload = manager
 
 
 @contextmanager
 def _use_layerwise_dit(model: torch.nn.Module, device: torch.device) -> Iterator[None]:
+    # 同一 expert 的多次 forward 共享 prefetch window，离开阶段时统一释放。
     with torch.cuda.device(device):
         try:
             yield
-        except BaseException:
-            # Diffusers 只在 forward 成功后释放当前 group。
-            torch.cuda.synchronize(device)
-            for module in model.modules():
-                hooks = getattr(module, "_diffusers_hook", None)
-                if hooks is None:
-                    continue
-                offload = hooks.get_hook("group_offloading")
-                if offload is not None and offload.group.offload_leader is module:
-                    offload.group.offload_()
-            tracker = model._diffusers_hook.get_hook("lazy_prefetch_group_offloading")
-            if tracker is not None:
-                tracker.execution_order.clear()
-            raise
+        finally:
+            model._mylws_layerwise_offload.release_after_use()
 
 
 def _token_major_output(
@@ -121,8 +121,8 @@ def generate_video(
     """使用两套 DiT 去噪并通过 VAE 解码，返回 [T, H, W, 3] 视频。
 
     generator 的设备须与 pipeline 的执行设备一致。启用 DiT layerwise offload 后，
-    snapshot offload 只用于 text encoder 和 VAE。conditioning 可以复用同一 prompt 和
-    negative_prompt 的 encode_conditioning 输出。
+    snapshot offload 只用于 text encoder 和 VAE，需先调用 enable_dit_layerwise_offload。
+    conditioning 可以复用同一 prompt 和 negative_prompt 的 encode_conditioning 输出。
     """
     assert pipe.transformer is not None and pipe.transformer_2 is not None
     assert pipe.config.boundary_ratio is not None and not pipe.config.expand_timesteps
