@@ -17,6 +17,7 @@ Lightweight implementations and examples for personal learning.
 - [NCCL Simple LSA Kernel](examples/nccl-simple-lsa/README.md) verifies a device-side in-place AllReduce over PCIe P2P.
 - [NCCL Pure GIN AlltoAll](examples/nccl-gin-alltoall/README.md) compares device-initiated network AlltoAll with `ncclAlltoAll`.
 - [CUDA Graph with autograd](examples/cuda_graph_autograd/README.md) captures a single function inside an eager training loop.
+- [Stream + Event sliding-window prefetch](examples/stream_event_prefetch/README.md) overlaps pinned H2D weight transfers with GPU compute using a fixed ring buffer and `CUDAEvent` backpressure.
 - [CuTe C++ basics](examples/cute/README.md) covers Layout, Tensor, slicing, tiling, thread partition, layout algebra, CUDA SGEMM, and Hopper WGMMA with TMA.
 - [Ray + NIXL communication](examples/ray_nixl/README.md): Transfer GPU tensors between two actors using `ray.put` / `ray.get`.
 - [TQ as KV](examples/tq/README.md): Read and write tensors by sample key and field name.
