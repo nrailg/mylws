@@ -92,6 +92,7 @@ def _kernel(length, heads, dim, remote_heads, group_heads, rank, block_q, block_
             T.clear(row_sum)
             T.fill(row_max, -T.infinity("float32"))
             T.clear(out)
+
             for block in T.Pipelined(T.ceildiv(q_start + block_q, block_k), num_stages=stages):
                 start = block * block_k
                 T.copy(K[start:start + block_k, q_head, :], k)
@@ -114,6 +115,7 @@ def _kernel(length, heads, dim, remote_heads, group_heads, rank, block_q, block_
                     T.copy(RV[start:start + block_k, remote_head, :], v)
                     update(q, k, v, score, p, out, row_max, prev_max, alpha, row_sum, part_sum,
                            q_start, start, False)
+
             for i in T.Parallel(block_q):
                 row_sum[i] += T.exp2((T.cast(sinks[q_head], "float32") * sink_scale - row_max[i]) * scale)
             for i, j in T.Parallel(block_q, dim):
