@@ -9,3 +9,8 @@
 | Fragment | 使用小写 `snake_case` 和 `_frag` 后缀 | `q_frag`、`acc_o_frag`、`d_q_frag` |
 
 同一 tensor 的局部 tile 保留其基本名称，并按实际分配方式加后缀。比如 `q` 对应 `T.alloc_shared` 分配的 `q_sh`，或 `T.alloc_fragment` 分配的 `q_frag`。
+
+# Python 风格
+
+- 整体遵循 PEP 8。
+- 当函数的 `args`、`kwargs` 或 `return` 返回值较长时，最后一个元素以尾逗号 `,` 结尾（多值 `return` 外层加 `()`），方便 `ruff` 自动按多行排版。
