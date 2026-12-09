@@ -14,7 +14,7 @@ from diffusers.models.transformers.transformer_wan import (
     WanTransformer3DModel,
 )
 
-_Condition = Literal["cond", "uncond"]
+_Condition = Literal['cond', 'uncond']
 
 
 class TextKVCache:

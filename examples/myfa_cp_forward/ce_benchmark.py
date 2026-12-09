@@ -22,44 +22,61 @@ from nccl_serial import NcclKV
 def benchmark(trace_dir, split_at):
     group = dist.group.WORLD
     rank = dist.get_rank(group)
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device('cuda', torch.cuda.current_device())
     cu = torch.tensor([0, 8192], dtype=torch.int32, device=device)
     sinks = torch.linspace(-2, 2, 32, device=device, dtype=torch.bfloat16)
     stream = torch.cuda.current_stream()
     inputs, expected = [], []
     for sample in range(2):
         rng = torch.Generator(device=device).manual_seed(122 + sample)
-        qkv = [torch.randn(8192, 32, 128, device=device, dtype=torch.bfloat16, generator=rng)
-               for _ in range(3)]
+        qkv = [
+            torch.randn(8192, 32, 128, device=device, dtype=torch.bfloat16, generator=rng)
+            for _ in range(3)
+        ]
         gold, _ = myfa_varlen_sw_sinks_forward(*qkv, cu, cu, 8192, sinks=sinks)
+
         def zigzag(x):
             blocks = x.chunk(4)
             return torch.cat((blocks[rank], blocks[3 - rank]))
+
         inputs.append(tuple(map(zigzag, qkv)))
         expected.append(zigzag(gold))
     del qkv, gold
     xchg = MyfaZigzagCPForward(inputs[0][1], group, split_at=split_at)
-    layout = {"split_at": split_at} if split_at else {}
+    layout = {'split_at': split_at} if split_at else {}
     baseline = NcclKV(inputs[0][1], group)
 
     def run(mode, sample):
         q, k, v = inputs[sample]
-        if mode == "allgather_full":
-            return allgather_forward(q, k, v, sinks, cu, group, groups=1, overlap=False,
-                                     comm_stream=stream)
-        if mode == "nccl_serial":
+        if mode == 'allgather_full':
+            return allgather_forward(
+                q, k, v, sinks, cu, group, groups=1, overlap=False, comm_stream=stream
+            )
+        if mode == 'nccl_serial':
             return baseline.forward(q, k, v, sinks)
-        return xchg.forward(q, k, v, sinks, overlap=(mode == "ce_overlap"))
+        return xchg.forward(q, k, v, sinks, overlap=(mode == 'ce_overlap'))
 
     # Compile both layouts before launching asynchronous inter-rank operations.
     q, k, v = inputs[0]
     scratch = torch.empty_like(q)
     for flag in (None, xchg.ready):
-        tile_forward(q, k, v, k, v, sinks, scratch, rank, ready=flag, epoch=0, **(layout if flag is not None else {}))
+        tile_forward(
+            q,
+            k,
+            v,
+            k,
+            v,
+            sinks,
+            scratch,
+            rank,
+            ready=flag,
+            epoch=0,
+            **(layout if flag is not None else {}),
+        )
     torch.cuda.synchronize()
     dist.barrier(group=group)
 
-    modes = ["allgather_full", "nccl_serial", "ce_serial", "ce_overlap"]
+    modes = ['allgather_full', 'nccl_serial', 'ce_serial', 'ce_overlap']
     for mode in modes:
         # Queue consecutive forwards on different inputs before checking the returned data.
         outs = [run(mode, i % 2) for i in range(6)]
@@ -68,13 +85,13 @@ def benchmark(trace_dir, split_at):
             try:
                 torch.testing.assert_close(out, expected[i % 2], atol=2e-3, rtol=1.6e-2)
             except AssertionError as error:
-                errors.append(f"rank={rank} {mode} input={i} {error}")
+                errors.append(f'rank={rank} {mode} input={i} {error}')
         failed = torch.tensor(bool(errors), device=device)
         dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
         if failed.item():
-            raise RuntimeError(errors[0] if errors else f"{mode}: peer mismatch")
+            raise RuntimeError(errors[0] if errors else f'{mode}: peer mismatch')
         if rank == 0:
-            print("passed", mode, flush=True)
+            print('passed', mode, flush=True)
     for mode in modes:
         for i in range(5):
             run(mode, i % 2)
@@ -84,13 +101,16 @@ def benchmark(trace_dir, split_at):
         for mode in modes:
             dist.barrier(group=group)
             torch.cuda.synchronize()
-            with torch.profiler.profile(activities=[
-                torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA,
-            ]) as prof:
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA,
+                ]
+            ) as prof:
                 for i in range(4):
                     run(mode, i % 2)
                 torch.cuda.synchronize()
-            prof.export_chrome_trace(str(trace_dir / f"{mode}-rank{rank}.json.gz"))
+            prof.export_chrome_trace(str(trace_dir / f'{mode}-rank{rank}.json.gz'))
     else:
         times = {mode: [] for mode in modes}
         wall_times = {mode: [] for mode in modes}
@@ -115,19 +135,25 @@ def benchmark(trace_dir, split_at):
                 times[mode].append(round(device_time, 5))
                 wall_times[mode].append(round(host_time, 5))
         if rank == 0:
-            print("samples_ms", json.dumps(times), flush=True)
-            print("median_ms", {k: statistics.median(v) for k, v in times.items()}, flush=True)
-            print("median_wall_ms", {k: statistics.median(v) for k, v in wall_times.items()}, flush=True)
+            print('samples_ms', json.dumps(times), flush=True)
+            print('median_ms', {k: statistics.median(v) for k, v in times.items()}, flush=True)
+            print(
+                'median_wall_ms',
+                {k: statistics.median(v) for k, v in wall_times.items()},
+                flush=True,
+            )
     xchg.close()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument("--trace-dir", type=Path)
-    parser.add_argument("--split-at", type=int, default=2048, help="number of remote KV rows in the first copy")
+    parser.add_argument('--trace-dir', type=Path)
+    parser.add_argument(
+        '--split-at', type=int, default=2048, help='number of remote KV rows in the first copy'
+    )
     args = parser.parse_args()
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl", device_id=torch.device("cuda", torch.cuda.current_device()))
+    torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
+    dist.init_process_group('nccl', device_id=torch.device('cuda', torch.cuda.current_device()))
     try:
         benchmark(args.trace_dir, args.split_at)
     finally:

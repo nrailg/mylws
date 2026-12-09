@@ -68,7 +68,7 @@ def get_timestep_embedding(
     Returns
         torch.Tensor: an [N x dim] Tensor of positional embeddings.
     """
-    assert len(timesteps.shape) == 1, "Timesteps should be a 1d-array"
+    assert len(timesteps.shape) == 1, 'Timesteps should be a 1d-array'
 
     half_dim = embedding_dim // 2
     exponent = -math.log(max_period) * torch.arange(
@@ -130,7 +130,7 @@ def apply_rotary_emb_qwen(
             x_real, x_imag = x.reshape(*x.shape[:-1], 2, -1).unbind(-2)  # [B, S, H, D//2]
             x_rotated = torch.cat([-x_imag, x_real], dim=-1)
         else:
-            raise ValueError(f"`use_real_unbind_dim={use_real_unbind_dim}` but should be -1 or -2.")
+            raise ValueError(f'`use_real_unbind_dim={use_real_unbind_dim}` but should be -1 or -2.')
 
         out = (x.float() * cos + x_rotated.float() * sin).to(x.dtype)
 
@@ -155,15 +155,17 @@ def compute_text_seq_len_from_mask(
 
     if encoder_hidden_states_mask.shape[:2] != (batch_size, text_seq_len):
         raise ValueError(
-            f"`encoder_hidden_states_mask` shape {encoder_hidden_states_mask.shape} must match "
-            f"(batch_size, text_seq_len)=({batch_size}, {text_seq_len})."
+            f'`encoder_hidden_states_mask` shape {encoder_hidden_states_mask.shape} must match '
+            f'(batch_size, text_seq_len)=({batch_size}, {text_seq_len}).'
         )
 
     if encoder_hidden_states_mask.dtype != torch.bool:
         encoder_hidden_states_mask = encoder_hidden_states_mask.to(torch.bool)
 
     position_ids = torch.arange(text_seq_len, device=encoder_hidden_states.device, dtype=torch.long)
-    active_positions = torch.where(encoder_hidden_states_mask, position_ids, position_ids.new_zeros(()))
+    active_positions = torch.where(
+        encoder_hidden_states_mask, position_ids, position_ids.new_zeros(())
+    )
     has_active = encoder_hidden_states_mask.any(dim=1)
     per_sample_len = torch.where(
         has_active,
@@ -177,7 +179,9 @@ class QwenTimestepProjEmbeddings(nn.Module):
     def __init__(self, embedding_dim, use_additional_t_cond=False):
         super().__init__()
 
-        self.time_proj = Timesteps(num_channels=256, flip_sin_to_cos=True, downscale_freq_shift=0, scale=1000)
+        self.time_proj = Timesteps(
+            num_channels=256, flip_sin_to_cos=True, downscale_freq_shift=0, scale=1000
+        )
         self.timestep_embedder = TimestepEmbedding(in_channels=256, time_embed_dim=embedding_dim)
         self.use_additional_t_cond = use_additional_t_cond
         if use_additional_t_cond:
@@ -185,12 +189,16 @@ class QwenTimestepProjEmbeddings(nn.Module):
 
     def forward(self, timestep, hidden_states, addition_t_cond=None) -> torch.Tensor:
         timesteps_proj = self.time_proj(timestep)
-        timesteps_emb = self.timestep_embedder(timesteps_proj.to(dtype=hidden_states.dtype))  # (N, D)
+        timesteps_emb = self.timestep_embedder(
+            timesteps_proj.to(dtype=hidden_states.dtype)
+        )  # (N, D)
 
         conditioning = timesteps_emb
         if self.use_additional_t_cond:
             if addition_t_cond is None:
-                raise ValueError("When additional_t_cond is True, addition_t_cond must be provided.")
+                raise ValueError(
+                    'When additional_t_cond is True, addition_t_cond must be provided.'
+                )
             addition_t_emb = self.addition_t_embedding(addition_t_cond)
             addition_t_emb = addition_t_emb.to(dtype=hidden_states.dtype)
             conditioning = conditioning + addition_t_emb
@@ -231,7 +239,9 @@ class QwenEmbedRope(nn.Module):
             index: [0, 1, 2, 3] 1D Tensor representing the position index of the token
         """
         assert dim % 2 == 0
-        freqs = torch.outer(index, 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float32).div(dim)))
+        freqs = torch.outer(
+            index, 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float32).div(dim))
+        )
         freqs = torch.polar(torch.ones_like(freqs), freqs)
         return freqs
 
@@ -257,7 +267,7 @@ class QwenEmbedRope(nn.Module):
                 sequence length. Can be either an int or a scalar tensor (for torch.compile compatibility).
         """
         if max_txt_seq_len is None:
-            raise ValueError("`max_txt_seq_len` must be provided.")
+            raise ValueError('`max_txt_seq_len` must be provided.')
 
         # Validate batch inference with variable-sized images
         if isinstance(video_fhw, list) and len(video_fhw) > 1:
@@ -265,10 +275,10 @@ class QwenEmbedRope(nn.Module):
             first_fhw = video_fhw[0]
             if not all(fhw == first_fhw for fhw in video_fhw):
                 logger.warning(
-                    "Batch inference with variable-sized images is not currently supported in QwenEmbedRope. "
-                    "All images in the batch should have the same dimensions (frame, height, width). "
+                    'Batch inference with variable-sized images is not currently supported in QwenEmbedRope. '
+                    'All images in the batch should have the same dimensions (frame, height, width). '
                     f"Detected sizes: {video_fhw}. Using the first image's dimensions {first_fhw} "
-                    "for RoPE computation, which may lead to incorrect results for other images in the batch."
+                    'for RoPE computation, which may lead to incorrect results for other images in the batch.'
                 )
 
         if isinstance(video_fhw, list):
@@ -303,21 +313,33 @@ class QwenEmbedRope(nn.Module):
     ) -> torch.Tensor:
         seq_lens = frame * height * width
         pos_freqs, neg_freqs = (
-            self._get_device_freqs(device) if device is not None else (self.pos_freqs, self.neg_freqs)
+            self._get_device_freqs(device)
+            if device is not None
+            else (self.pos_freqs, self.neg_freqs)
         )
 
         freqs_pos = pos_freqs.split([x // 2 for x in self.axes_dim], dim=1)
         freqs_neg = neg_freqs.split([x // 2 for x in self.axes_dim], dim=1)
 
-        freqs_frame = freqs_pos[0][idx : idx + frame].view(frame, 1, 1, -1).expand(frame, height, width, -1)
+        freqs_frame = (
+            freqs_pos[0][idx : idx + frame].view(frame, 1, 1, -1).expand(frame, height, width, -1)
+        )
         if self.scale_rope:
-            freqs_height = torch.cat([freqs_neg[1][-(height - height // 2) :], freqs_pos[1][: height // 2]], dim=0)
+            freqs_height = torch.cat(
+                [freqs_neg[1][-(height - height // 2) :], freqs_pos[1][: height // 2]], dim=0
+            )
             freqs_height = freqs_height.view(1, height, 1, -1).expand(frame, height, width, -1)
-            freqs_width = torch.cat([freqs_neg[2][-(width - width // 2) :], freqs_pos[2][: width // 2]], dim=0)
+            freqs_width = torch.cat(
+                [freqs_neg[2][-(width - width // 2) :], freqs_pos[2][: width // 2]], dim=0
+            )
             freqs_width = freqs_width.view(1, 1, width, -1).expand(frame, height, width, -1)
         else:
-            freqs_height = freqs_pos[1][:height].view(1, height, 1, -1).expand(frame, height, width, -1)
-            freqs_width = freqs_pos[2][:width].view(1, 1, width, -1).expand(frame, height, width, -1)
+            freqs_height = (
+                freqs_pos[1][:height].view(1, height, 1, -1).expand(frame, height, width, -1)
+            )
+            freqs_width = (
+                freqs_pos[2][:width].view(1, 1, width, -1).expand(frame, height, width, -1)
+            )
 
         freqs = torch.cat([freqs_frame, freqs_height, freqs_width], dim=-1).reshape(seq_lens, -1)
         return freqs.clone().contiguous()
@@ -355,7 +377,9 @@ class QwenEmbedLayer3DRope(nn.Module):
             index: [0, 1, 2, 3] 1D Tensor representing the position index of the token
         """
         assert dim % 2 == 0
-        freqs = torch.outer(index, 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float32).div(dim)))
+        freqs = torch.outer(
+            index, 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float32).div(dim))
+        )
         freqs = torch.polar(torch.ones_like(freqs), freqs)
         return freqs
 
@@ -388,10 +412,10 @@ class QwenEmbedLayer3DRope(nn.Module):
             first_entry = video_fhw[0]
             if not all(entry == first_entry for entry in video_fhw):
                 logger.warning(
-                    "Batch inference with variable-sized images is not currently supported in QwenEmbedLayer3DRope. "
-                    "All images in the batch should have the same layer structure. "
+                    'Batch inference with variable-sized images is not currently supported in QwenEmbedLayer3DRope. '
+                    'All images in the batch should have the same layer structure. '
                     f"Detected sizes: {video_fhw}. Using the first image's layer structure {first_entry} "
-                    "for RoPE computation, which may lead to incorrect results for other images in the batch."
+                    'for RoPE computation, which may lead to incorrect results for other images in the batch.'
                 )
 
         if isinstance(video_fhw, list):
@@ -429,21 +453,33 @@ class QwenEmbedLayer3DRope(nn.Module):
     def _compute_video_freqs(self, frame, height, width, idx=0, device: torch.device = None):
         seq_lens = frame * height * width
         pos_freqs, neg_freqs = (
-            self._get_device_freqs(device) if device is not None else (self.pos_freqs, self.neg_freqs)
+            self._get_device_freqs(device)
+            if device is not None
+            else (self.pos_freqs, self.neg_freqs)
         )
 
         freqs_pos = pos_freqs.split([x // 2 for x in self.axes_dim], dim=1)
         freqs_neg = neg_freqs.split([x // 2 for x in self.axes_dim], dim=1)
 
-        freqs_frame = freqs_pos[0][idx : idx + frame].view(frame, 1, 1, -1).expand(frame, height, width, -1)
+        freqs_frame = (
+            freqs_pos[0][idx : idx + frame].view(frame, 1, 1, -1).expand(frame, height, width, -1)
+        )
         if self.scale_rope:
-            freqs_height = torch.cat([freqs_neg[1][-(height - height // 2) :], freqs_pos[1][: height // 2]], dim=0)
+            freqs_height = torch.cat(
+                [freqs_neg[1][-(height - height // 2) :], freqs_pos[1][: height // 2]], dim=0
+            )
             freqs_height = freqs_height.view(1, height, 1, -1).expand(frame, height, width, -1)
-            freqs_width = torch.cat([freqs_neg[2][-(width - width // 2) :], freqs_pos[2][: width // 2]], dim=0)
+            freqs_width = torch.cat(
+                [freqs_neg[2][-(width - width // 2) :], freqs_pos[2][: width // 2]], dim=0
+            )
             freqs_width = freqs_width.view(1, 1, width, -1).expand(frame, height, width, -1)
         else:
-            freqs_height = freqs_pos[1][:height].view(1, height, 1, -1).expand(frame, height, width, -1)
-            freqs_width = freqs_pos[2][:width].view(1, 1, width, -1).expand(frame, height, width, -1)
+            freqs_height = (
+                freqs_pos[1][:height].view(1, height, 1, -1).expand(frame, height, width, -1)
+            )
+            freqs_width = (
+                freqs_pos[2][:width].view(1, 1, width, -1).expand(frame, height, width, -1)
+            )
 
         freqs = torch.cat([freqs_frame, freqs_height, freqs_width], dim=-1).reshape(seq_lens, -1)
         return freqs.clone().contiguous()
@@ -452,7 +488,9 @@ class QwenEmbedLayer3DRope(nn.Module):
     def _compute_condition_freqs(self, frame, height, width, device: torch.device = None):
         seq_lens = frame * height * width
         pos_freqs, neg_freqs = (
-            self._get_device_freqs(device) if device is not None else (self.pos_freqs, self.neg_freqs)
+            self._get_device_freqs(device)
+            if device is not None
+            else (self.pos_freqs, self.neg_freqs)
         )
 
         freqs_pos = pos_freqs.split([x // 2 for x in self.axes_dim], dim=1)
@@ -460,13 +498,21 @@ class QwenEmbedLayer3DRope(nn.Module):
 
         freqs_frame = freqs_neg[0][-1:].view(frame, 1, 1, -1).expand(frame, height, width, -1)
         if self.scale_rope:
-            freqs_height = torch.cat([freqs_neg[1][-(height - height // 2) :], freqs_pos[1][: height // 2]], dim=0)
+            freqs_height = torch.cat(
+                [freqs_neg[1][-(height - height // 2) :], freqs_pos[1][: height // 2]], dim=0
+            )
             freqs_height = freqs_height.view(1, height, 1, -1).expand(frame, height, width, -1)
-            freqs_width = torch.cat([freqs_neg[2][-(width - width // 2) :], freqs_pos[2][: width // 2]], dim=0)
+            freqs_width = torch.cat(
+                [freqs_neg[2][-(width - width // 2) :], freqs_pos[2][: width // 2]], dim=0
+            )
             freqs_width = freqs_width.view(1, 1, width, -1).expand(frame, height, width, -1)
         else:
-            freqs_height = freqs_pos[1][:height].view(1, height, 1, -1).expand(frame, height, width, -1)
-            freqs_width = freqs_pos[2][:width].view(1, 1, width, -1).expand(frame, height, width, -1)
+            freqs_height = (
+                freqs_pos[1][:height].view(1, height, 1, -1).expand(frame, height, width, -1)
+            )
+            freqs_width = (
+                freqs_pos[2][:width].view(1, 1, width, -1).expand(frame, height, width, -1)
+            )
 
         freqs = torch.cat([freqs_frame, freqs_height, freqs_width], dim=-1).reshape(seq_lens, -1)
         return freqs.clone().contiguous()
@@ -478,7 +524,7 @@ def _use_inference_kernels(x: torch.Tensor) -> bool:
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and not torch.is_grad_enabled()
-        and not torch.is_autocast_enabled("cuda")
+        and not torch.is_autocast_enabled('cuda')
     )
 
 
@@ -507,9 +553,9 @@ class QwenDoubleStreamAttnProcessor2_0:
     _inference_kernels: ModuleType | None = None
 
     def __init__(self):
-        if not hasattr(F, "scaled_dot_product_attention"):
+        if not hasattr(F, 'scaled_dot_product_attention'):
             raise ImportError(
-                "QwenDoubleStreamAttnProcessor2_0 requires PyTorch 2.0, to use it, please upgrade PyTorch to 2.0."
+                'QwenDoubleStreamAttnProcessor2_0 requires PyTorch 2.0, to use it, please upgrade PyTorch to 2.0.'
             )
 
     def _joint_qkv(
@@ -537,7 +583,9 @@ class QwenDoubleStreamAttnProcessor2_0:
 
         image_projections = (attn.to_q, attn.to_k, attn.to_v)
         text_projections = (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj)
-        if not all(_use_plain_linear(layer, image) for layer in (*image_projections, *text_projections)):
+        if not all(
+            _use_plain_linear(layer, image) for layer in (*image_projections, *text_projections)
+        ):
             return None
 
         norms = (attn.norm_q, attn.norm_k, attn.norm_added_q, attn.norm_added_k)
@@ -574,13 +622,23 @@ class QwenDoubleStreamAttnProcessor2_0:
             image_rows = image.transpose(0, 1).flatten(0, 1)
             text_rows = text.transpose(0, 1).flatten(0, 1)
         query, key, value = kernels.joint_qkv(
-            image_rows, text_rows, image_weights, image_biases, text_weights, text_biases,
-            masked, rope[0], rope[1],
-            [norm.weight for norm in norms], [norm.eps for norm in norms],
+            image_rows,
+            text_rows,
+            image_weights,
+            image_biases,
+            text_weights,
+            text_biases,
+            masked,
+            rope[0],
+            rope[1],
+            [norm.weight for norm in norms],
+            [norm.eps for norm in norms],
             batch_size,
         )
         if batch_size == 1:
-            return tuple(buf.unflatten(-1, (-1, head_dim)).unsqueeze(0) for buf in (query, key, value))
+            return tuple(
+                buf.unflatten(-1, (-1, head_dim)).unsqueeze(0) for buf in (query, key, value)
+            )
         return tuple(
             buf.view(-1, batch_size, buf.shape[1] // head_dim, head_dim).transpose(0, 1)
             for buf in (query, key, value)
@@ -650,19 +708,25 @@ class QwenDoubleStreamAttnProcessor2_0:
         image_rotary_emb: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if encoder_hidden_states is None:
-            raise ValueError("QwenDoubleStreamAttnProcessor2_0 requires encoder_hidden_states (text stream)")
+            raise ValueError(
+                'QwenDoubleStreamAttnProcessor2_0 requires encoder_hidden_states (text stream)'
+            )
 
-        assert hidden_states.shape[0] == encoder_hidden_states.shape[0], "Image and text batch sizes must match"
+        assert hidden_states.shape[0] == encoder_hidden_states.shape[0], (
+            'Image and text batch sizes must match'
+        )
 
         if attention_mask is not None:
             raise ValueError(
-                "QwenDoubleStreamAttnProcessor2_0 does not accept an external attention_mask. "
-                "Pass encoder_hidden_states_mask to let the processor build the joint mask."
+                'QwenDoubleStreamAttnProcessor2_0 does not accept an external attention_mask. '
+                'Pass encoder_hidden_states_mask to let the processor build the joint mask.'
             )
 
         if encoder_hidden_states_mask is not None:
             seq_img = hidden_states.shape[1]
-            image_mask = torch.ones((hidden_states.shape[0], seq_img), dtype=torch.bool, device=hidden_states.device)
+            image_mask = torch.ones(
+                (hidden_states.shape[0], seq_img), dtype=torch.bool, device=hidden_states.device
+            )
             attention_mask = torch.cat([encoder_hidden_states_mask, image_mask], dim=1)
             attention_mask = attention_mask[:, None, None, :]
 
@@ -716,7 +780,7 @@ class QwenImageTransformerBlock(nn.Module):
         dim: int,
         num_attention_heads: int,
         attention_head_dim: int,
-        qk_norm: str = "rms_norm",
+        qk_norm: str = 'rms_norm',
         eps: float = 1e-6,
         zero_cond_t: bool = False,
     ):
@@ -746,7 +810,7 @@ class QwenImageTransformerBlock(nn.Module):
             eps=eps,
         )
         self.img_norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
-        self.img_mlp = FeedForward(dim=dim, dim_out=dim, activation_fn="gelu-approximate")
+        self.img_mlp = FeedForward(dim=dim, dim_out=dim, activation_fn='gelu-approximate')
 
         # Text processing modules
         self.txt_mod = nn.Sequential(
@@ -756,7 +820,7 @@ class QwenImageTransformerBlock(nn.Module):
         self.txt_norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         # Text doesn't need separate attention - it's handled by img_attn joint computation
         self.txt_norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
-        self.txt_mlp = FeedForward(dim=dim, dim_out=dim, activation_fn="gelu-approximate")
+        self.txt_mlp = FeedForward(dim=dim, dim_out=dim, activation_fn='gelu-approximate')
 
         self.zero_cond_t = zero_cond_t
 
@@ -802,7 +866,7 @@ class QwenImageTransformerBlock(nn.Module):
         activation = mlp.net[0]
         if (
             type(activation) is GELU
-            and activation.approximate == "tanh"
+            and activation.approximate == 'tanh'
             and not mlp._forward_pre_hooks
             and not mlp._forward_hooks
             and not activation._forward_pre_hooks
@@ -848,12 +912,16 @@ class QwenImageTransformerBlock(nn.Module):
         )
         if fused:
             img_modulated = kernels.norm_modulate(hidden_states, img_mod1, self.img_norm1.eps)
-            txt_modulated = kernels.norm_modulate(encoder_hidden_states, txt_mod1, self.txt_norm1.eps)
+            txt_modulated = kernels.norm_modulate(
+                encoder_hidden_states, txt_mod1, self.txt_norm1.eps
+            )
         else:
             img_modulated, img_gate1 = self._modulate(
                 self.img_norm1(hidden_states), img_mod1, modulate_index
             )
-            txt_modulated, txt_gate1 = self._modulate(self.txt_norm1(encoder_hidden_states), txt_mod1)
+            txt_modulated, txt_gate1 = self._modulate(
+                self.txt_norm1(encoder_hidden_states), txt_mod1
+            )
 
         joint_attention_kwargs = joint_attention_kwargs or {}
         img_attn_output, txt_attn_output = self.attn(
@@ -874,7 +942,9 @@ class QwenImageTransformerBlock(nn.Module):
             img_mlp_output = self._inference_mlp(self.img_mlp, img_modulated2)
             hidden_states = kernels.gated_residual(hidden_states, img_mlp_output, img_mod2)
             txt_mlp_output = self._inference_mlp(self.txt_mlp, txt_modulated2)
-            encoder_hidden_states = kernels.gated_residual(encoder_hidden_states, txt_mlp_output, txt_mod2)
+            encoder_hidden_states = kernels.gated_residual(
+                encoder_hidden_states, txt_mlp_output, txt_mod2
+            )
         else:
             hidden_states = hidden_states + img_gate1 * img_attn_output
             encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
@@ -882,7 +952,9 @@ class QwenImageTransformerBlock(nn.Module):
                 self.img_norm2(hidden_states), img_mod2, modulate_index
             )
             hidden_states = hidden_states + img_gate2 * self.img_mlp(img_modulated2)
-            txt_modulated2, txt_gate2 = self._modulate(self.txt_norm2(encoder_hidden_states), txt_mod2)
+            txt_modulated2, txt_gate2 = self._modulate(
+                self.txt_norm2(encoder_hidden_states), txt_mod2
+            )
             encoder_hidden_states = encoder_hidden_states + txt_gate2 * self.txt_mlp(txt_modulated2)
 
         # Clip to prevent overflow for fp16
@@ -923,24 +995,30 @@ class QwenImageTransformer2DModel(
     """
 
     _supports_gradient_checkpointing = True
-    _no_split_modules = ["QwenImageTransformerBlock"]
-    _skip_layerwise_casting_patterns = ["pos_embed", "norm"]
-    _repeated_blocks = ["QwenImageTransformerBlock"]
+    _no_split_modules = ['QwenImageTransformerBlock']
+    _skip_layerwise_casting_patterns = ['pos_embed', 'norm']
+    _repeated_blocks = ['QwenImageTransformerBlock']
     # Make CP plan compatible with https://github.com/huggingface/diffusers/pull/12702
     _cp_plan = {
-        "transformer_blocks.0": {
-            "hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-            "encoder_hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+        'transformer_blocks.0': {
+            'hidden_states': ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+            'encoder_hidden_states': ContextParallelInput(
+                split_dim=1, expected_dims=3, split_output=False
+            ),
         },
-        "transformer_blocks.*": {
-            "modulate_index": ContextParallelInput(split_dim=1, expected_dims=2, split_output=False),
-            "encoder_hidden_states_mask": ContextParallelInput(split_dim=1, expected_dims=2, split_output=False),
+        'transformer_blocks.*': {
+            'modulate_index': ContextParallelInput(
+                split_dim=1, expected_dims=2, split_output=False
+            ),
+            'encoder_hidden_states_mask': ContextParallelInput(
+                split_dim=1, expected_dims=2, split_output=False
+            ),
         },
-        "pos_embed": {
+        'pos_embed': {
             0: ContextParallelInput(split_dim=0, expected_dims=2, split_output=True),
             1: ContextParallelInput(split_dim=0, expected_dims=2, split_output=True),
         },
-        "proj_out": ContextParallelOutput(gather_dim=1, expected_dims=3),
+        'proj_out': ContextParallelOutput(gather_dim=1, expected_dims=3),
     }
     # Tensor-parallel plan: how each block's fused/unfused Linears shard across the TP mesh. Qwen-Image is fully
     # unfused (separate Q/K/V and separate img/txt MLPs), so every entry is plain "colwise"/"rowwise" (torch's
@@ -948,18 +1026,18 @@ class QwenImageTransformer2DModel(
     # norm_out stay replicated (intentionally absent here).
     _tp_plan = {
         # double-stream (MMDiT) blocks
-        "transformer_blocks.*.attn.to_q": "colwise",
-        "transformer_blocks.*.attn.to_k": "colwise",
-        "transformer_blocks.*.attn.to_v": "colwise",
-        "transformer_blocks.*.attn.to_out.0": "rowwise",
-        "transformer_blocks.*.attn.add_q_proj": "colwise",
-        "transformer_blocks.*.attn.add_k_proj": "colwise",
-        "transformer_blocks.*.attn.add_v_proj": "colwise",
-        "transformer_blocks.*.attn.to_add_out": "rowwise",
-        "transformer_blocks.*.img_mlp.net.0.proj": "colwise",
-        "transformer_blocks.*.img_mlp.net.2": "rowwise",
-        "transformer_blocks.*.txt_mlp.net.0.proj": "colwise",
-        "transformer_blocks.*.txt_mlp.net.2": "rowwise",
+        'transformer_blocks.*.attn.to_q': 'colwise',
+        'transformer_blocks.*.attn.to_k': 'colwise',
+        'transformer_blocks.*.attn.to_v': 'colwise',
+        'transformer_blocks.*.attn.to_out.0': 'rowwise',
+        'transformer_blocks.*.attn.add_q_proj': 'colwise',
+        'transformer_blocks.*.attn.add_k_proj': 'colwise',
+        'transformer_blocks.*.attn.add_v_proj': 'colwise',
+        'transformer_blocks.*.attn.to_add_out': 'rowwise',
+        'transformer_blocks.*.img_mlp.net.0.proj': 'colwise',
+        'transformer_blocks.*.img_mlp.net.2': 'rowwise',
+        'transformer_blocks.*.txt_mlp.net.0.proj': 'colwise',
+        'transformer_blocks.*.txt_mlp.net.2': 'rowwise',
     }
 
     @register_to_config
@@ -983,9 +1061,13 @@ class QwenImageTransformer2DModel(
         self.inner_dim = num_attention_heads * attention_head_dim
 
         if not use_layer3d_rope:
-            self.pos_embed = QwenEmbedRope(theta=10000, axes_dim=list(axes_dims_rope), scale_rope=True)
+            self.pos_embed = QwenEmbedRope(
+                theta=10000, axes_dim=list(axes_dims_rope), scale_rope=True
+            )
         else:
-            self.pos_embed = QwenEmbedLayer3DRope(theta=10000, axes_dim=list(axes_dims_rope), scale_rope=True)
+            self.pos_embed = QwenEmbedLayer3DRope(
+                theta=10000, axes_dim=list(axes_dims_rope), scale_rope=True
+            )
 
         self.time_text_embed = QwenTimestepProjEmbeddings(
             embedding_dim=self.inner_dim, use_additional_t_cond=use_additional_t_cond
@@ -1008,8 +1090,12 @@ class QwenImageTransformer2DModel(
             ]
         )
 
-        self.norm_out = AdaLayerNormContinuous(self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6)
-        self.proj_out = nn.Linear(self.inner_dim, patch_size * patch_size * self.out_channels, bias=True)
+        self.norm_out = AdaLayerNormContinuous(
+            self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6
+        )
+        self.proj_out = nn.Linear(
+            self.inner_dim, patch_size * patch_size * self.out_channels, bias=True
+        )
 
         self.gradient_checkpointing = False
         self.zero_cond_t = zero_cond_t
@@ -1041,7 +1127,7 @@ class QwenImageTransformer2DModel(
         additional_t_cond: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """返回同一 timestep 的 serial CFG positive 和 negative prediction。"""
-        assert not self.training, "forward_cfg requires eval mode"
+        assert not self.training, 'forward_cfg requires eval mode'
         positive_image = self.img_in(hidden_states)
         temb, modulate_index = self._timestep_conditioning(
             timestep, positive_image, img_shapes, None, additional_t_cond
@@ -1061,22 +1147,36 @@ class QwenImageTransformer2DModel(
         negative_text_len = negative_encoder_hidden_states.shape[1]
         negative_rotary_emb = image_rotary_emb
         if negative_text_len != text_len:
-            assert img_shapes is not None, "img_shapes required for different text lengths"
+            assert img_shapes is not None, 'img_shapes required for different text lengths'
             negative_rotary_emb = self.pos_embed(
                 img_shapes, max_txt_seq_len=negative_text_len, device=positive_image.device
             )
 
         positive = self._forward_transformer(
-            positive_image, encoder_hidden_states, encoder_hidden_states_mask,
-            temb, modulate_index, image_rotary_emb, None, None, modulation,
+            positive_image,
+            encoder_hidden_states,
+            encoder_hidden_states_mask,
+            temb,
+            modulate_index,
+            image_rotary_emb,
+            None,
+            None,
+            modulation,
         )
         negative = self._forward_transformer(
-            positive_image, negative_encoder_hidden_states, negative_encoder_hidden_states_mask,
-            temb, modulate_index, negative_rotary_emb, None, None, modulation,
+            positive_image,
+            negative_encoder_hidden_states,
+            negative_encoder_hidden_states_mask,
+            temb,
+            modulate_index,
+            negative_rotary_emb,
+            None,
+            None,
+            modulation,
         )
         return positive, negative
 
-    @apply_lora_scale("attention_kwargs")
+    @apply_lora_scale('attention_kwargs')
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1131,11 +1231,19 @@ class QwenImageTransformer2DModel(
         )
         if image_rotary_emb is None:
             image_rotary_emb = self.pos_embed(
-                img_shapes, max_txt_seq_len=encoder_hidden_states.shape[1], device=hidden_states.device
+                img_shapes,
+                max_txt_seq_len=encoder_hidden_states.shape[1],
+                device=hidden_states.device,
             )
         output = self._forward_transformer(
-            hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb,
-            modulate_index, image_rotary_emb, attention_kwargs, controlnet_block_samples,
+            hidden_states,
+            encoder_hidden_states,
+            encoder_hidden_states_mask,
+            temb,
+            modulate_index,
+            image_rotary_emb,
+            attention_kwargs,
+            controlnet_block_samples,
         )
         if not return_dict:
             return (output,)
@@ -1154,7 +1262,10 @@ class QwenImageTransformer2DModel(
         if self.zero_cond_t:
             timestep = torch.cat([timestep, timestep * 0], dim=0)
             modulate_index = torch.tensor(
-                [[0] * prod(sample[0]) + [1] * sum([prod(s) for s in sample[1:]]) for sample in img_shapes],
+                [
+                    [0] * prod(sample[0]) + [1] * sum([prod(s) for s in sample[1:]])
+                    for sample in img_shapes
+                ],
                 device=timestep.device,
                 dtype=torch.int,
             )
@@ -1219,7 +1330,9 @@ class QwenImageTransformer2DModel(
             if controlnet_block_samples is not None:
                 interval_control = len(self.transformer_blocks) / len(controlnet_block_samples)
                 interval_control = int(np.ceil(interval_control))
-                hidden_states = hidden_states + controlnet_block_samples[index_block // interval_control]
+                hidden_states = (
+                    hidden_states + controlnet_block_samples[index_block // interval_control]
+                )
 
         if self.zero_cond_t:
             temb = temb.chunk(2, dim=0)[0]

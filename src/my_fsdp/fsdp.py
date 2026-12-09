@@ -94,7 +94,7 @@ class MinimalFSDP(nn.Module):
             local_shards[weight] = nn.Parameter(local.clone(memory_format=torch.contiguous_format))
             self._rows[name] = rows
         for name, weight in list(block.named_parameters(remove_duplicate=False)):
-            parent, _, attr = name.rpartition(".")
+            parent, _, attr = name.rpartition('.')
             block.get_submodule(parent).register_parameter(attr, local_shards[weight])
 
     @override
@@ -107,7 +107,7 @@ class MinimalFSDP(nn.Module):
         try:
             output = functional_call(self.block, dict(zip(shards, weights, strict=True)), (x,))
             current_versions = [weight._version for weight in weights]
-            assert versions == current_versions, "block modified a gathered weight"
+            assert versions == current_versions, 'block modified a gathered weight'
             assert isinstance(output, torch.Tensor)
             # 返回 weight 的 view 时，输出需要在释放临时 storage 后仍可读取。
             if any(output.untyped_storage() is param.buffer.untyped_storage() for param in params):
@@ -117,6 +117,7 @@ class MinimalFSDP(nn.Module):
                 param.reshard()
 
         if output.requires_grad:
+
             def restore_weights(_grad: torch.Tensor) -> None:
                 for param in params:
                     param.all_gather()

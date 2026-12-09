@@ -32,10 +32,10 @@ class _Block(nn.Module):
 def _run_rank(
     rank: int, backend: str, init_method: str, check: Callable[[int, torch.device], None]
 ) -> None:
-    device = torch.device("cpu")
-    if backend == "nccl":
+    device = torch.device('cpu')
+    if backend == 'nccl':
         torch.cuda.set_device(rank)
-        device = torch.device("cuda", rank)
+        device = torch.device('cuda', rank)
     dist.init_process_group(
         backend, init_method=init_method, rank=rank, world_size=2, timeout=timedelta(seconds=60)
     )
@@ -73,10 +73,12 @@ def _compare_training(rank: int, device: torch.device, *, loops: int) -> None:
 
         ref_y = ref(ref_x)
         with (
-            patch.object(dist, "all_gather_into_tensor", wraps=dist.all_gather_into_tensor)
-            as all_gather,
-            patch.object(dist, "reduce_scatter_tensor", wraps=dist.reduce_scatter_tensor)
-            as reduce_scatter,
+            patch.object(
+                dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor
+            ) as all_gather,
+            patch.object(
+                dist, 'reduce_scatter_tensor', wraps=dist.reduce_scatter_tensor
+            ) as reduce_scatter,
         ):
             y = x
             for _ in range(loops):
@@ -103,7 +105,7 @@ def _compare_training(rank: int, device: torch.device, *, loops: int) -> None:
         ref_optim.step()
         for shard, weight in zip(block.parameters(), ref.parameters(), strict=True):
             torch.testing.assert_close(shard, torch.tensor_split(weight, 2, dim=0)[rank])
-            for name in ("exp_avg", "exp_avg_sq"):
+            for name in ('exp_avg', 'exp_avg_sq'):
                 moment = torch.tensor_split(ref_optim.state[weight][name], 2, dim=0)[rank]
                 torch.testing.assert_close(optim.state[shard][name], moment)
 
@@ -122,17 +124,17 @@ def _check_embedding(rank: int, device: torch.device) -> None:
 
     renorm = MinimalFSDP(nn.Embedding(5, 3, max_norm=0.1).to(device))
     for mode in (torch.enable_grad(), torch.inference_mode()):
-        with mode, pytest.raises(AssertionError, match="block modified a gathered weight"):
+        with mode, pytest.raises(AssertionError, match='block modified a gathered weight'):
             renorm(indices)
 
 
 @pytest.mark.parametrize(
-    "check",
+    'check',
     [partial(_compare_training, loops=1), partial(_compare_training, loops=3), _check_embedding],
-    ids=["one-loop", "three-loops", "embedding"],
+    ids=['one-loop', 'three-loops', 'embedding'],
 )
 def test_full_shard(check: Callable[[int, torch.device], None], tmp_path: Path) -> None:
     """用双 rank 对照 DDP 的梯度及更新，验证 storage 生命周期和 Embedding 边界。"""
-    backend = os.environ.get("MY_FSDP_TEST_BACKEND", "gloo")
-    assert backend in ("gloo", "nccl")
-    mp.spawn(_run_rank, (backend, (tmp_path / "store").as_uri(), check), nprocs=2)
+    backend = os.environ.get('MY_FSDP_TEST_BACKEND', 'gloo')
+    assert backend in ('gloo', 'nccl')
+    mp.spawn(_run_rank, (backend, (tmp_path / 'store').as_uri(), check), nprocs=2)

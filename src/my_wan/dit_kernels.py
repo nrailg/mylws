@@ -138,8 +138,18 @@ def _norm(
     output = torch.empty_like(x)
     residual = x if norm_index == 1 else torch.empty_like(x)
     _residual_layer_norm[(batch * tokens,)](
-        x, update, modulation, norm.weight, norm.bias, output, residual,
-        tokens, width, norm.eps, norm_index, triton.next_power_of_2(width),
+        x,
+        update,
+        modulation,
+        norm.weight,
+        norm.bias,
+        output,
+        residual,
+        tokens,
+        width,
+        norm.eps,
+        norm_index,
+        triton.next_power_of_2(width),
         enable_fp_fusion=False,
     )
     return output, residual
@@ -165,8 +175,18 @@ class _FusedSelfAttention(WanAttnProcessor):
         head_dim = width // attn.heads
         cos, sin = rotary_emb
         _rms_norm_rope[(batch * tokens, 2)](
-            query, key, attn.norm_q.weight, attn.norm_k.weight, cos, sin, tokens,
-            width, head_dim, query.stride(1), attn.norm_q.eps, triton.next_power_of_2(width),
+            query,
+            key,
+            attn.norm_q.weight,
+            attn.norm_k.weight,
+            cos,
+            sin,
+            tokens,
+            width,
+            head_dim,
+            query.stride(1),
+            attn.norm_q.eps,
+            triton.next_power_of_2(width),
             enable_fp_fusion=False,
         )
 
@@ -207,7 +227,14 @@ def _fused_block_forward(
     _, tokens, width = hidden_states.shape
     output = torch.empty_like(hidden_states)
     _ffn_residual[(triton.cdiv(output.numel(), 1024),)](
-        hidden_states, update, modulation, output, output.numel(), tokens, width, 1024,
+        hidden_states,
+        update,
+        modulation,
+        output,
+        output.numel(),
+        tokens,
+        width,
+        1024,
         enable_fp_fusion=False,
     )
     return output
@@ -238,5 +265,5 @@ def enable_fused_linear_gelu(pipe: WanPipeline) -> None:
     for transformer in (pipe.transformer, pipe.transformer_2):
         for block in transformer.blocks:
             activation = block.ffn.net[0]
-            assert isinstance(activation, GELU) and activation.approximate == "tanh"
+            assert isinstance(activation, GELU) and activation.approximate == 'tanh'
             activation.forward = MethodType(_linear_gelu_forward, activation)

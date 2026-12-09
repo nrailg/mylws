@@ -11,8 +11,14 @@ from torch.autograd.function import once_differentiable
 
 @triton.jit
 def _gather_kernel(
-    X, VALID, Y, INVERSE, H: tl.constexpr, K: tl.constexpr, X_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr
+    X,
+    VALID,
+    Y,
+    INVERSE,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     block = tl.program_id(1)
@@ -35,11 +41,11 @@ def _reduce_kernel(
     WEIGHTED: tl.constexpr,
     X_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
-    CONTIGUOUS: tl.constexpr = False
+    CONTIGUOUS: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    total = tl.full((BLOCK, ), 0, tl.float32)
+    total = tl.full((BLOCK,), 0, tl.float32)
     for k in tl.static_range(K):
         slot = row * K + k
         if CONTIGUOUS:
@@ -69,7 +75,7 @@ def _weighted_backward_kernel(
     NEED_X: tl.constexpr,
     NEED_W: tl.constexpr,
     BLOCK: tl.constexpr,
-    CONTIGUOUS: tl.constexpr = False
+    CONTIGUOUS: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     if CONTIGUOUS:
@@ -88,8 +94,9 @@ def _weighted_backward_kernel(
 
 class _SlotGather(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, rows: torch.Tensor, valid: torch.Tensor,
-                top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        ctx: Any, rows: torch.Tensor, valid: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         inverse = torch.full((rows.shape[0], top_k), -1, device=rows.device, dtype=torch.int32)
         output = rows.new_empty((valid.numel(), rows.shape[1]))
         if valid.numel():
@@ -111,7 +118,7 @@ class _SlotGather(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx: Any, grad: torch.Tensor, _inverse_grad: None) -> tuple:
-        (inverse, ) = ctx.saved_tensors
+        (inverse,) = ctx.saved_tensors
         grad = grad.contiguous()
         output = grad.new_empty((inverse.shape[0], ctx.hidden))
         if inverse.shape[0]:
@@ -132,8 +139,11 @@ class _SlotGather(torch.autograd.Function):
 class _WeightedSlotReduce(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx: Any, projected: torch.Tensor, weights: torch.Tensor, valid: torch.Tensor,
-        inverse: torch.Tensor
+        ctx: Any,
+        projected: torch.Tensor,
+        weights: torch.Tensor,
+        valid: torch.Tensor,
+        inverse: torch.Tensor,
     ) -> torch.Tensor:
         output = projected.new_empty((inverse.shape[0], projected.shape[1]))
         if inverse.shape[0]:
@@ -168,7 +178,7 @@ class _WeightedSlotReduce(torch.autograd.Function):
         dx = grad.new_empty(ctx.projected_shape, dtype=ctx.projected_dtype) if need_x else None
         dw = grad.new_zeros(ctx.weights_shape, dtype=torch.float32) if need_w else None
         if valid.numel():
-            _weighted_backward_kernel[(valid.numel(), )](
+            _weighted_backward_kernel[(valid.numel(),)](
                 grad,
                 projected,
                 weights,
@@ -222,7 +232,7 @@ class _ContiguousWeightedReduce(torch.autograd.Function):
         dx = grad.new_empty(ctx.projected_shape, dtype=ctx.projected_dtype) if need_x else None
         dw = grad.new_empty(ctx.weights_shape, dtype=torch.float32) if need_w else None
         if ctx.projected_shape[0]:
-            _weighted_backward_kernel[(ctx.projected_shape[0], )](
+            _weighted_backward_kernel[(ctx.projected_shape[0],)](
                 grad,
                 projected,
                 weights,
@@ -263,18 +273,25 @@ def weighted_reduce_contiguous(projected: torch.Tensor, weights: torch.Tensor) -
         If device, dtype, shape or layout does not match the input contract.
     """
     if (
-        not projected.is_cuda or projected.dtype not in (torch.bfloat16, torch.float32) or
-        projected.ndim != 2 or projected.shape[1] <= 0 or projected.stride(1) != 1 or
-        weights.ndim != 2 or weights.dtype != torch.float32 or not weights.is_contiguous() or
-        weights.device != projected.device or weights.shape[1] <= 0 or
-        projected.shape[0] != weights.numel()
+        not projected.is_cuda
+        or projected.dtype not in (torch.bfloat16, torch.float32)
+        or projected.ndim != 2
+        or projected.shape[1] <= 0
+        or projected.stride(1) != 1
+        or weights.ndim != 2
+        or weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or weights.device != projected.device
+        or weights.shape[1] <= 0
+        or projected.shape[0] != weights.numel()
     ):
-        raise ValueError("weighted_reduce_contiguous requires matching CUDA rows and FP32 weights")
+        raise ValueError('weighted_reduce_contiguous requires matching CUDA rows and FP32 weights')
     return _ContiguousWeightedReduce.apply(projected, weights)
 
 
-def gather_slots(rows: torch.Tensor, valid: torch.Tensor,
-                 top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+def gather_slots(
+    rows: torch.Tensor, valid: torch.Tensor, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather expert-sorted slots with a deterministic input-gradient reduction.
 
     Parameters
@@ -298,14 +315,16 @@ def gather_slots(rows: torch.Tensor, valid: torch.Tensor,
         If device, dtype, shape or layout does not match the input contract.
     """
     if not rows.is_cuda or rows.dtype not in (torch.bfloat16, torch.float32):
-        raise ValueError("gather_slots requires BF16/FP32 CUDA rows")
+        raise ValueError('gather_slots requires BF16/FP32 CUDA rows')
     if rows.ndim != 2 or rows.shape[1] <= 0 or rows.stride(1) != 1 or top_k <= 0:
-        raise ValueError("gather_slots requires contiguous columns and positive top_k")
+        raise ValueError('gather_slots requires contiguous columns and positive top_k')
     if (
-        valid.ndim != 1 or valid.dtype != torch.int64 or not valid.is_contiguous() or
-        valid.device != rows.device
+        valid.ndim != 1
+        or valid.dtype != torch.int64
+        or not valid.is_contiguous()
+        or valid.device != rows.device
     ):
-        raise ValueError("gather_slots requires same-device contiguous int64 slot indices")
+        raise ValueError('gather_slots requires same-device contiguous int64 slot indices')
     return _SlotGather.apply(rows, valid, top_k)
 
 
@@ -335,19 +354,30 @@ def weighted_reduce_slots(
         If device, dtype, shape or layout does not match the input contract.
     """
     if (
-        not projected.is_cuda or projected.dtype not in (torch.bfloat16, torch.float32) or
-        projected.ndim != 2 or projected.shape[1] <= 0 or projected.stride(1) != 1
+        not projected.is_cuda
+        or projected.dtype not in (torch.bfloat16, torch.float32)
+        or projected.ndim != 2
+        or projected.shape[1] <= 0
+        or projected.stride(1) != 1
     ):
         raise ValueError(
-            "weighted_reduce_slots requires BF16/FP32 CUDA rows with contiguous columns"
+            'weighted_reduce_slots requires BF16/FP32 CUDA rows with contiguous columns'
         )
     if (
-        weights.ndim != 2 or weights.shape[1] <= 0 or weights.shape != inverse.shape or
-        weights.dtype != torch.float32 or not weights.is_contiguous() or
-        weights.device != projected.device or inverse.device != projected.device or
-        inverse.dtype != torch.int32 or not inverse.is_contiguous() or valid.ndim != 1 or
-        valid.device != projected.device or valid.dtype != torch.int64 or
-        not valid.is_contiguous() or valid.numel() != projected.shape[0]
+        weights.ndim != 2
+        or weights.shape[1] <= 0
+        or weights.shape != inverse.shape
+        or weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or weights.device != projected.device
+        or inverse.device != projected.device
+        or inverse.dtype != torch.int32
+        or not inverse.is_contiguous()
+        or valid.ndim != 1
+        or valid.device != projected.device
+        or valid.dtype != torch.int64
+        or not valid.is_contiguous()
+        or valid.numel() != projected.shape[0]
     ):
-        raise ValueError("weighted_reduce_slots routing metadata does not match projected rows")
+        raise ValueError('weighted_reduce_slots routing metadata does not match projected rows')
     return _WeightedSlotReduce.apply(projected, weights, valid, inverse)

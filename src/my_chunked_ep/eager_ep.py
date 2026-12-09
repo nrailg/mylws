@@ -23,6 +23,7 @@ class _AllToAllUneven(torch.autograd.Function):
     (sender becomes receiver and vice versa), so backward applies the same op with the
     splits swapped.
     """
+
     @staticmethod
     def forward(ctx, group, input, in_splits, out_splits):
         ctx.group = group
@@ -34,15 +35,18 @@ class _AllToAllUneven(torch.autograd.Function):
             input.contiguous(),
             output_split_sizes=out_splits,
             input_split_sizes=in_splits,
-            group=group
+            group=group,
         )
         return out
 
     @staticmethod
     def backward(ctx, grad):
-        return None, _AllToAllUneven.apply(
-            ctx.group, grad, ctx.out_splits, ctx.in_splits
-        ), None, None
+        return (
+            None,
+            _AllToAllUneven.apply(ctx.group, grad, ctx.out_splits, ctx.in_splits),
+            None,
+            None,
+        )
 
 
 def all_to_all_uneven(
@@ -97,7 +101,7 @@ def eager_ep(
     flat_hidden = hidden_states.repeat_interleave(top_k, dim=0)
 
     # Group by owning rank so each rank's payload is contiguous.
-    target_rank = torch.div(flat_expert, num_local_experts, rounding_mode="floor")
+    target_rank = torch.div(flat_expert, num_local_experts, rounding_mode='floor')
     order = torch.argsort(target_rank, stable=True)
     send_counts = torch.bincount(target_rank, minlength=ep_size)
     recv_counts = torch.empty_like(send_counts)

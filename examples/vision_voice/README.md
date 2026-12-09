@@ -97,11 +97,11 @@ import os
 
 from gradio_client import Client, handle_file
 
-client = Client(f"http://{os.environ['__HOST_IP__']}:8080")
+client = Client(f'http://{os.environ["__HOST_IP__"]}:8080')
 transcript, answer, wav_path, timing = client.predict(
-    handle_file("cup.png"), handle_file("question.wav"), "Chinese", api_name="/ask"
+    handle_file('cup.png'), handle_file('question.wav'), 'Chinese', api_name='/ask'
 )
-print(transcript, answer, wav_path, timing, sep="\n")
+print(transcript, answer, wav_path, timing, sep='\n')
 ```
 
 ## Gemini 验证

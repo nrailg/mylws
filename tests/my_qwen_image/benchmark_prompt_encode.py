@@ -12,10 +12,10 @@ from transformers import Qwen2Tokenizer, Qwen2_5_VLForConditionalGeneration
 GROUP_SIZE = 8
 WARMUP_GROUPS = 2
 MEASURED_GROUPS = 3
-DEVICE = torch.device("cuda:0")
+DEVICE = torch.device('cuda:0')
 PROMPTS = (
-    "A red fox in a snowy pine forest under soft morning light, detailed wildlife photography.",
-    "blurry, low resolution, distorted anatomy",
+    'A red fox in a snowy pine forest under soft morning light, detailed wildlife photography.',
+    'blurry, low resolution, distorted anatomy',
 )
 
 PromptEncoding = tuple[torch.Tensor, torch.Tensor | None]
@@ -40,7 +40,7 @@ def encode_once(pipe: QwenImagePipeline) -> EncodedGroup:
 
 
 def verify_encodings(baseline_group: EncodedGroup, reused_group: EncodedGroup) -> None:
-    for name, baseline, reused in zip(("positive", "negative"), baseline_group, reused_group):
+    for name, baseline, reused in zip(('positive', 'negative'), baseline_group, reused_group):
         baseline_embeddings, baseline_mask = baseline
         reused_embeddings, reused_mask = reused
         assert baseline_embeddings.shape[0] == GROUP_SIZE
@@ -55,8 +55,8 @@ def verify_encodings(baseline_group: EncodedGroup, reused_group: EncodedGroup) -
             valid_tokens = baseline_mask[0].sum().item()
             mask_shape = tuple(baseline_mask.shape)
         print(
-            f"{name} valid_tokens={valid_tokens} "
-            f"embeddings={tuple(baseline_embeddings.shape)} mask={mask_shape}"
+            f'{name} valid_tokens={valid_tokens} '
+            f'embeddings={tuple(baseline_embeddings.shape)} mask={mask_shape}'
         )
 
 
@@ -76,18 +76,18 @@ def measure(
 
 @torch.inference_mode()
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Measure Qwen-Image same-prompt encoder reuse.")
-    parser.add_argument("checkpoint", type=Path)
+    parser = argparse.ArgumentParser(description='Measure Qwen-Image same-prompt encoder reuse.')
+    parser.add_argument('checkpoint', type=Path)
     args = parser.parse_args()
 
     assert torch.cuda.device_count() == 1
-    print(f"device={torch.cuda.get_device_name(DEVICE)} torch={torch.__version__}", flush=True)
-    tokenizer = Qwen2Tokenizer.from_pretrained(args.checkpoint / "tokenizer", local_files_only=True)
+    print(f'device={torch.cuda.get_device_name(DEVICE)} torch={torch.__version__}', flush=True)
+    tokenizer = Qwen2Tokenizer.from_pretrained(args.checkpoint / 'tokenizer', local_files_only=True)
     text_encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        args.checkpoint / "text_encoder",
+        args.checkpoint / 'text_encoder',
         local_files_only=True,
         dtype=torch.bfloat16,
-        device_map={"": str(DEVICE)},
+        device_map={'': str(DEVICE)},
     ).eval()
     pipe = QwenImagePipeline(
         scheduler=None, vae=None, text_encoder=text_encoder, tokenizer=tokenizer, transformer=None
@@ -105,16 +105,16 @@ def main() -> None:
         baseline_runs.append(measure(encode_independently, pipe))
         reused_runs.append(measure(encode_once, pipe))
 
-    print(f"group={GROUP_SIZE} warmups={WARMUP_GROUPS} samples={MEASURED_GROUPS} equality=exact")
-    print(f"model_allocated_gib={model_bytes / 2**30:.3f}")
-    for name, runs in (("independent", baseline_runs), ("reused", reused_runs)):
+    print(f'group={GROUP_SIZE} warmups={WARMUP_GROUPS} samples={MEASURED_GROUPS} equality=exact')
+    print(f'model_allocated_gib={model_bytes / 2**30:.3f}')
+    for name, runs in (('independent', baseline_runs), ('reused', reused_runs)):
         timings, peaks = zip(*runs)
-        samples = ", ".join(f"{elapsed:.3f}" for elapsed in timings)
+        samples = ', '.join(f'{elapsed:.3f}' for elapsed in timings)
         print(
-            f"{name} encoder_and_embedding_prep_group_ms=[{samples}] "
-            f"median_ms={median(timings):.3f} peak_allocated_gib={max(peaks) / 2**30:.3f}"
+            f'{name} encoder_and_embedding_prep_group_ms=[{samples}] '
+            f'median_ms={median(timings):.3f} peak_allocated_gib={max(peaks) / 2**30:.3f}'
         )
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

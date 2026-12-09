@@ -137,15 +137,17 @@ def benchmark(
     times_ms.sort()
     median_ms = times_ms[len(times_ms) // 2]
     print(
-        f"{name:26s} | median={median_ms:7.2f} ms | "
-        f"peak_alloc={peak_alloc_mib:7.1f} MiB | peak_reserved={peak_resv_mib:7.1f} MiB"
+        f'{name:26s} | median={median_ms:7.2f} ms | '
+        f'peak_alloc={peak_alloc_mib:7.1f} MiB | peak_reserved={peak_resv_mib:7.1f} MiB'
     )
     return out_cpu, median_ms, peak_alloc_mib, peak_resv_mib
 
 
 @torch.no_grad()
-def run_case(label: str, num_layers: int, tokens: int, dim: int, window: int, device: torch.device) -> None:
-    print(f"\n=== {label} ===")
+def run_case(
+    label: str, num_layers: int, tokens: int, dim: int, window: int, device: torch.device
+) -> None:
+    print(f'\n=== {label} ===')
     torch.manual_seed(0)
     dtype = torch.bfloat16
     scale = dim**-0.5
@@ -163,19 +165,21 @@ def run_case(label: str, num_layers: int, tokens: int, dim: int, window: int, de
     torch.cuda.synchronize(device)
     h2d_ms = (time.perf_counter() - t0) * 1000
     del slot
-    print(f"Pure H2D ({total_mib:.0f} MiB): {h2d_ms:.2f} ms ({total_mib / 1024 / (h2d_ms / 1000):.1f} GiB/s)")
+    print(
+        f'Pure H2D ({total_mib:.0f} MiB): {h2d_ms:.2f} ms ({total_mib / 1024 / (h2d_ms / 1000):.1f} GiB/s)'
+    )
 
     ref_cpu, t_serial, _, _ = benchmark(
-        "serial_offload", lambda: run_serial_offload(x0, cpu_weights), device
+        'serial_offload', lambda: run_serial_offload(x0, cpu_weights), device
     )
     _, t_diff, _, _ = benchmark(
-        "diffusers_stream_sync",
+        'diffusers_stream_sync',
         lambda: run_diffusers_stream_sync(x0, cpu_weights),
         device,
         ref_cpu=ref_cpu,
     )
     _, t_ring, _, _ = benchmark(
-        f"event_ring_buffer (w={window})",
+        f'event_ring_buffer (w={window})',
         lambda: run_event_ring_buffer(x0, cpu_weights, window=window),
         device,
         ref_cpu=ref_cpu,
@@ -183,7 +187,7 @@ def run_case(label: str, num_layers: int, tokens: int, dim: int, window: int, de
 
     gpu_weights = [w.to(device) for w in cpu_weights]
     benchmark(
-        "resident (upper bound)",
+        'resident (upper bound)',
         lambda: run_resident(x0, gpu_weights),
         device,
         ref_cpu=ref_cpu,
@@ -192,19 +196,33 @@ def run_case(label: str, num_layers: int, tokens: int, dim: int, window: int, de
     torch.cuda.empty_cache()
 
     print(
-        f"Speedup vs serial: event_ring={t_serial / t_ring:.2f}x, "
-        f"diffusers_sync={t_serial / t_diff:.2f}x | "
-        f"event_ring vs diffusers_sync: {t_diff / t_ring:.2f}x"
+        f'Speedup vs serial: event_ring={t_serial / t_ring:.2f}x, '
+        f'diffusers_sync={t_serial / t_diff:.2f}x | '
+        f'event_ring vs diffusers_sync: {t_diff / t_ring:.2f}x'
     )
 
 
 def main() -> None:
-    assert torch.cuda.device_count() >= 1, "This example requires one CUDA GPU"
-    device = torch.device("cuda:0")
-    print(f"GPU: {torch.cuda.get_device_name(device)}, PyTorch: {torch.__version__}")
-    run_case("Balanced (16x 128 MiB, T=4096)", num_layers=16, tokens=4096, dim=8192, window=2, device=device)
-    run_case("Compute-heavy (16x 128 MiB, T=16384)", num_layers=16, tokens=16384, dim=8192, window=2, device=device)
+    assert torch.cuda.device_count() >= 1, 'This example requires one CUDA GPU'
+    device = torch.device('cuda:0')
+    print(f'GPU: {torch.cuda.get_device_name(device)}, PyTorch: {torch.__version__}')
+    run_case(
+        'Balanced (16x 128 MiB, T=4096)',
+        num_layers=16,
+        tokens=4096,
+        dim=8192,
+        window=2,
+        device=device,
+    )
+    run_case(
+        'Compute-heavy (16x 128 MiB, T=16384)',
+        num_layers=16,
+        tokens=16384,
+        dim=8192,
+        window=2,
+        device=device,
+    )
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

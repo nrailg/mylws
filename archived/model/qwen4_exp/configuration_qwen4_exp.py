@@ -25,7 +25,7 @@ from transformers.modeling_rope_utils import RopeParameters
 from transformers.utils import auto_docstring
 
 
-@auto_docstring(checkpoint="Qwen/Qwen4-Exp")
+@auto_docstring(checkpoint='Qwen/Qwen4-Exp')
 @strict
 class Qwen4ExpTextConfig(PreTrainedConfig):
     r"""
@@ -77,32 +77,32 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
         Activation used by the output gate of linear attention. If unset, `hidden_act` is used.
     """
 
-    model_type = "qwen4_exp_text"
+    model_type = 'qwen4_exp_text'
     base_model_tp_plan = {
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
-        "layers.*.mlp.shared_expert.gate_proj": "colwise",
-        "layers.*.mlp.shared_expert.up_proj": "colwise",
-        "layers.*.mlp.shared_expert.down_proj": "rowwise",
-        "layers.*.linear_attn.in_proj_qkv": "colwise_gather_output",
-        "layers.*.linear_attn.in_proj_z": "colwise_gather_output",
-        "layers.*.linear_attn.in_proj_b": "colwise_gather_output",
-        "layers.*.linear_attn.in_proj_a": "colwise_gather_output",
-        "layers.*.linear_attn.out_proj": "colwise_gather_output",
-        "layers.*.self_attn.indexer.index_qk_proj": "colwise_gather_output",
-        "layers.*.attn_hyper_connection.input_mix_weight_down": "rowwise_split_input",
-        "layers.*.mlp_hyper_connection.input_mix_weight_down": "rowwise_split_input",
-        "hyper_connection_mixer.input_mix_weight_down": "rowwise_split_input",
+        'layers.*.mlp.experts.gate_up_proj': 'packed_colwise',
+        'layers.*.mlp.experts.down_proj': 'rowwise',
+        'layers.*.mlp.experts': 'moe_tp_experts',
+        'layers.*.mlp.shared_expert.gate_proj': 'colwise',
+        'layers.*.mlp.shared_expert.up_proj': 'colwise',
+        'layers.*.mlp.shared_expert.down_proj': 'rowwise',
+        'layers.*.linear_attn.in_proj_qkv': 'colwise_gather_output',
+        'layers.*.linear_attn.in_proj_z': 'colwise_gather_output',
+        'layers.*.linear_attn.in_proj_b': 'colwise_gather_output',
+        'layers.*.linear_attn.in_proj_a': 'colwise_gather_output',
+        'layers.*.linear_attn.out_proj': 'colwise_gather_output',
+        'layers.*.self_attn.indexer.index_qk_proj': 'colwise_gather_output',
+        'layers.*.attn_hyper_connection.input_mix_weight_down': 'rowwise_split_input',
+        'layers.*.mlp_hyper_connection.input_mix_weight_down': 'rowwise_split_input',
+        'hyper_connection_mixer.input_mix_weight_down': 'rowwise_split_input',
         # It's extremely important to shard this embedding as its size is ~45B == 90 GiB - we shard on dim 1, as the checkpoints
         # for it are sharded on dim0 (this way Concatenate and tp do not work on the same dim and everything is easy)
-        "layers.*.ple.ple_embedding.ngram_embedding": "embedding_colwise",
+        'layers.*.ple.ple_embedding.ngram_embedding': 'embedding_colwise',
     }
     base_model_pp_plan = None
     base_model_ep_plan = {
-        "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-        "layers.*.mlp.experts.down_proj": "grouped_gemm",
-        "layers.*.mlp.experts": "ep_dispatch_experts",
+        'layers.*.mlp.experts.gate_up_proj': 'grouped_gemm',
+        'layers.*.mlp.experts.down_proj': 'grouped_gemm',
+        'layers.*.mlp.experts': 'ep_dispatch_experts',
     }
 
     vocab_size: int = 248320
@@ -110,7 +110,7 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
     num_hidden_layers: int = 40
     num_attention_heads: int = 16
     num_key_value_heads: int = 2
-    hidden_act: str = "silu"
+    hidden_act: str = 'silu'
     max_position_embeddings: int = 32768
     initializer_range: float = 0.02
     rms_norm_eps: float = 1e-6
@@ -135,12 +135,12 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
     pad_token_id: int | None = None
     bos_token_id: int | None = None
     eos_token_id: int | list[int] | None = None
-    base_config_key = "text_config"
-    ignore_keys_at_rope_validation = {"mrope_section", "mrope_interleaved"}
+    base_config_key = 'text_config'
+    ignore_keys_at_rope_validation = {'mrope_section', 'mrope_interleaved'}
     base_model_fsdp_plan = {
-        "embed_tokens": "free_full_weight",
-        "layers.*": "free_full_weight",
-        "hyper_connection_mixer": "keep_full_weight",
+        'embed_tokens': 'free_full_weight',
+        'layers.*': 'free_full_weight',
+        'hyper_connection_mixer': 'keep_full_weight',
     }
 
     hc_count: int = 4
@@ -171,92 +171,105 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
         self.number_of_conv_states = 3 if self.ple_layer_ids else 1
 
         if self.layer_types is None:
-            interval_pattern = kwargs.pop("full_attention_interval", 4)
+            interval_pattern = kwargs.pop('full_attention_interval', 4)
             self.layer_types = [
-                "linear_attention" if (i + 1) % interval_pattern else "indexed_attention"
+                'linear_attention' if (i + 1) % interval_pattern else 'indexed_attention'
                 for i in range(self.num_hidden_layers)
             ]
         # The real checkpoint contains "full_attention" entries for layers that are actually using an indexer
-        elif "full_attention" in self.layer_types:
+        elif 'full_attention' in self.layer_types:
             self.layer_types = [
-                "indexed_attention" if layer == "full_attention" else layer for layer in self.layer_types
+                'indexed_attention' if layer == 'full_attention' else layer
+                for layer in self.layer_types
             ]
 
         super().__post_init__(**kwargs)
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates Qwen4-Exp architecture invariants."""
-        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
+        unsupported_layer_types = sorted(
+            set(self.layer_types) - {'linear_attention', 'indexed_attention'}
+        )
         if unsupported_layer_types:
-            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
+            raise ValueError(f'Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.')
         output_gate_type = self.output_gate_type or self.hidden_act
-        if output_gate_type not in {"sigmoid", "silu"}:
-            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
+        if output_gate_type not in {'sigmoid', 'silu'}:
+            raise ValueError(f'Unsupported Qwen4-Exp output gate activation: {output_gate_type}.')
         if self.hc_count <= 1:
-            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
+            raise ValueError(f'Qwen4-Exp requires hc_count > 1, got {self.hc_count}.')
         if self.num_experts <= 0:
-            raise ValueError(f"num_experts must be > 0, got {self.num_experts}.")
+            raise ValueError(f'num_experts must be > 0, got {self.num_experts}.')
         if not 0 < self.num_experts_per_tok <= self.num_experts:
             raise ValueError(
-                "num_experts_per_tok must be in [1, num_experts], "
-                f"got {self.num_experts_per_tok} and {self.num_experts}."
+                'num_experts_per_tok must be in [1, num_experts], '
+                f'got {self.num_experts_per_tok} and {self.num_experts}.'
             )
         if self.moe_intermediate_size <= 0 or self.shared_expert_intermediate_size <= 0:
-            raise ValueError("moe_intermediate_size and shared_expert_intermediate_size must be > 0.")
+            raise ValueError(
+                'moe_intermediate_size and shared_expert_intermediate_size must be > 0.'
+            )
         qsa_fields = (
-            "indexer_n_heads",
-            "indexer_kv_heads",
-            "indexer_head_dim",
-            "indexer_budget",
-            "indexer_compress_ratio",
+            'indexer_n_heads',
+            'indexer_kv_heads',
+            'indexer_head_dim',
+            'indexer_budget',
+            'indexer_compress_ratio',
         )
         qsa_values = {name: getattr(self, name) for name in qsa_fields}
         if any(value is not None for value in qsa_values.values()):
             missing = [name for name, value in qsa_values.items() if value is None]
             if missing:
-                raise ValueError(f"QSA config is missing required fields: {missing}.")
+                raise ValueError(f'QSA config is missing required fields: {missing}.')
             if any(value <= 0 for value in qsa_values.values()):
-                raise ValueError(f"QSA config values must be positive: {qsa_values}.")
+                raise ValueError(f'QSA config values must be positive: {qsa_values}.')
             if self.indexer_kv_heads != 1:
-                raise ValueError("Qwen4-Exp QSA requires indexer_kv_heads=1.")
+                raise ValueError('Qwen4-Exp QSA requires indexer_kv_heads=1.')
             if self.indexer_budget % self.indexer_compress_ratio != 0:
-                raise ValueError("indexer_budget must be divisible by indexer_compress_ratio.")
-            partial_rotary_factor = (self.rope_parameters or {}).get("partial_rotary_factor", 1.0)
+                raise ValueError('indexer_budget must be divisible by indexer_compress_ratio.')
+            partial_rotary_factor = (self.rope_parameters or {}).get('partial_rotary_factor', 1.0)
             rotary_dim = int(self.head_dim * partial_rotary_factor)
             if rotary_dim > self.indexer_head_dim:
                 raise ValueError(
-                    f"Qwen4-Exp attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
-                    f"indexer_head_dim={self.indexer_head_dim}."
+                    f'Qwen4-Exp attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, '
+                    f'indexer_head_dim={self.indexer_head_dim}.'
                 )
 
         if self.ple_layer_ids:
             ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
             if ngram_heads <= 0 or self.ple_embed_dim <= 0 or self.ple_embed_dim % ngram_heads != 0:
                 raise ValueError(
-                    "ple_embed_dim and the total number of n-gram heads must be positive, and ple_embed_dim must be "
-                    f"divisible by the number of heads: {self.ple_embed_dim} % {ngram_heads} != 0."
+                    'ple_embed_dim and the total number of n-gram heads must be positive, and ple_embed_dim must be '
+                    f'divisible by the number of heads: {self.ple_embed_dim} % {ngram_heads} != 0.'
                 )
             invalid_ple_layers = [
-                layer_id for layer_id in self.ple_layer_ids if layer_id < 1 or layer_id > self.num_hidden_layers
+                layer_id
+                for layer_id in self.ple_layer_ids
+                if layer_id < 1 or layer_id > self.num_hidden_layers
             ]
             if invalid_ple_layers:
                 raise ValueError(
-                    f"ple_layer_ids must contain one-indexed ids in [1, {self.num_hidden_layers}], "
-                    f"got {invalid_ple_layers}."
+                    f'ple_layer_ids must contain one-indexed ids in [1, {self.num_hidden_layers}], '
+                    f'got {invalid_ple_layers}.'
                 )
             non_linear_ple_layers = [
-                layer_id for layer_id in self.ple_layer_ids if self.layer_types[layer_id - 1] != "linear_attention"
+                layer_id
+                for layer_id in self.ple_layer_ids
+                if self.layer_types[layer_id - 1] != 'linear_attention'
             ]
             if non_linear_ple_layers:
                 raise ValueError(
-                    "Qwen4-Exp PLE is only supported on linear_attention layers, "
-                    f"got PLE on layers {non_linear_ple_layers}."
+                    'Qwen4-Exp PLE is only supported on linear_attention layers, '
+                    f'got PLE on layers {non_linear_ple_layers}.'
                 )
-            if self.eos_token_id is None or isinstance(self.eos_token_id, list) and not self.eos_token_id:
-                raise ValueError("eos_token_id must be set when Qwen4-Exp PLE layers are enabled.")
+            if (
+                self.eos_token_id is None
+                or isinstance(self.eos_token_id, list)
+                and not self.eos_token_id
+            ):
+                raise ValueError('eos_token_id must be set when Qwen4-Exp PLE layers are enabled.')
 
 
-@auto_docstring(checkpoint="Qwen/Qwen4-Exp")
+@auto_docstring(checkpoint='Qwen/Qwen4-Exp')
 @strict
 class Qwen4ExpVisionConfig(PreTrainedConfig):
     r"""
@@ -266,14 +279,14 @@ class Qwen4ExpVisionConfig(PreTrainedConfig):
         The maximum sequence length that this model might ever be used with
     """
 
-    model_type = "qwen4_exp_vision"
-    base_config_key = "vision_config"
-    default_rope_type = "axial"
-    attribute_map = {"num_attention_heads": "num_heads", "num_hidden_layers": "depth"}
+    model_type = 'qwen4_exp_vision'
+    base_config_key = 'vision_config'
+    default_rope_type = 'axial'
+    attribute_map = {'num_attention_heads': 'num_heads', 'num_hidden_layers': 'depth'}
 
     depth: int = 27
     hidden_size: int = 1152
-    hidden_act: str = "gelu_pytorch_tanh"
+    hidden_act: str = 'gelu_pytorch_tanh'
     intermediate_size: int = 4304
     num_heads: int = 16
     in_channels: int = 3
@@ -287,7 +300,7 @@ class Qwen4ExpVisionConfig(PreTrainedConfig):
     base_model_fsdp_plan = None
 
 
-@auto_docstring(checkpoint="Qwen/Qwen4-Exp")
+@auto_docstring(checkpoint='Qwen/Qwen4-Exp')
 @strict
 class Qwen4ExpConfig(PreTrainedConfig):
     r"""
@@ -302,10 +315,10 @@ class Qwen4ExpConfig(PreTrainedConfig):
     ```
     """
 
-    model_type = "qwen4_exp"
+    model_type = 'qwen4_exp'
     sub_configs_defaults = {
-        "vision_config": Qwen4ExpVisionConfig,
-        "text_config": Qwen4ExpTextConfig,
+        'vision_config': Qwen4ExpVisionConfig,
+        'text_config': Qwen4ExpTextConfig,
     }
 
     text_config: dict | PreTrainedConfig | None = None
@@ -319,10 +332,13 @@ class Qwen4ExpConfig(PreTrainedConfig):
     base_model_fsdp_plan = None
 
     def __post_init__(self, **kwargs):
-        if isinstance(self.vision_config, dict) and self.vision_config.get("model_type") == "qwen4_exp":
+        if (
+            isinstance(self.vision_config, dict)
+            and self.vision_config.get('model_type') == 'qwen4_exp'
+        ):
             # old ckpt with incorrect model type -> override manually
-            self.vision_config["model_type"] = "qwen4_exp_vision"
+            self.vision_config['model_type'] = 'qwen4_exp_vision'
         super().__post_init__(**kwargs)
 
 
-__all__ = ["Qwen4ExpConfig", "Qwen4ExpTextConfig", "Qwen4ExpVisionConfig"]
+__all__ = ['Qwen4ExpConfig', 'Qwen4ExpTextConfig', 'Qwen4ExpVisionConfig']

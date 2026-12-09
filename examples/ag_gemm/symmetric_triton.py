@@ -30,7 +30,7 @@ def _wait_for_shard(ready_ptr, row):
             bar.sync 0;
             mov.u32 $0, $2;
         }""",
-        constraints="=r,l,r",
+        constraints='=r,l,r',
         args=[ready_ptr, row],
         dtype=tl.int32,
         is_pure=False,
@@ -40,10 +40,19 @@ def _wait_for_shard(ready_ptr, row):
 
 @triton.jit
 def _persistent_gemm(
-    a, b, c, ready,
-    RANK: tl.constexpr, RANKS: tl.constexpr, GRID: tl.constexpr,
-    ROW_TILES_PER_RANK: tl.constexpr, COL_TILES: tl.constexpr, K_TILES: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    a,
+    b,
+    c,
+    ready,
+    RANK: tl.constexpr,
+    RANKS: tl.constexpr,
+    GRID: tl.constexpr,
+    ROW_TILES_PER_RANK: tl.constexpr,
+    COL_TILES: tl.constexpr,
+    K_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     # GEMM 按 local rank、后续 peer rank 的顺序消费 tile，与 copy stream 的顺序一致。
     tiles_per_rank = ROW_TILES_PER_RANK * COL_TILES
@@ -109,9 +118,18 @@ class SymmetricGatherGemm:
         if not overlap:
             compute_stream.wait_stream(self.copy_stream)
         _persistent_gemm[(self.grid,)](
-            self.a_desc, self.b_desc, self.c_desc, self.ready,
-            self.rank, self.ranks, self.grid, *self.tile_counts,
-            self.block_m, self.block_n, self.block_k, num_warps=4,
+            self.a_desc,
+            self.b_desc,
+            self.c_desc,
+            self.ready,
+            self.rank,
+            self.ranks,
+            self.grid,
+            *self.tile_counts,
+            self.block_m,
+            self.block_n,
+            self.block_k,
+            num_warps=4,
         )
         # 下一次调用可在 compute stream 上安全复用接收 buffer 和 ready flags。
         compute_stream.wait_stream(self.copy_stream)
@@ -120,23 +138,23 @@ class SymmetricGatherGemm:
 
 def main() -> None:
     """在固定 FP16 shape 上对比 NCCL 和 Symmetric Memory 路径。"""
-    parser = argparse.ArgumentParser(description="Symmetric Memory + Triton AllGather GEMM")
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--iters", type=int, default=30)
-    parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--check-only", action="store_true")
+    parser = argparse.ArgumentParser(description='Symmetric Memory + Triton AllGather GEMM')
+    parser.add_argument('--warmup', type=int, default=5)
+    parser.add_argument('--iters', type=int, default=30)
+    parser.add_argument('--repeats', type=int, default=5)
+    parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
     assert min(args.warmup, args.iters, args.repeats) > 0
 
     m, n, k = 8192, 14336, 4096
-    ranks = int(os.environ["WORLD_SIZE"])
-    assert ranks in (2, 8) and ranks == int(os.environ["LOCAL_WORLD_SIZE"])
+    ranks = int(os.environ['WORLD_SIZE'])
+    assert ranks in (2, 8) and ranks == int(os.environ['LOCAL_WORLD_SIZE'])
     assert ranks <= torch.cuda.device_count()
-    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    device = torch.device('cuda', int(os.environ['LOCAL_RANK']))
     torch.cuda.set_device(device)
-    dist.init_process_group("nccl", device_id=device)
+    dist.init_process_group('nccl', device_id=device)
     rank = dist.get_rank()
-    assert symm_mem.get_backend(device) == "CUDA"
+    assert symm_mem.get_backend(device) == 'CUDA'
 
     torch.manual_seed(123 + rank)
     a = torch.randn((m // ranks, k), dtype=torch.float16, device=device) / k**0.5
@@ -149,15 +167,17 @@ def main() -> None:
         torch.testing.assert_close(result, expected, atol=0.003, rtol=0.01)
     torch.testing.assert_close(nccl.chunked(True), expected, atol=0.003, rtol=0.01)
     if rank == 0:
-        print(f"PASS: {ranks} ranks, FP16 M={m} N={n} K={k}, PyTorch {torch.__version__}, "
-              f"Triton {triton.__version__}, {torch.cuda.get_device_name(device)}")
+        print(
+            f'PASS: {ranks} ranks, FP16 M={m} N={n} K={k}, PyTorch {torch.__version__}, '
+            f'Triton {triton.__version__}, {torch.cuda.get_device_name(device)}'
+        )
 
     if not args.check_only:
         runs = {
-            "nccl_full": nccl.full_gather,
-            "nccl_chunked_overlap": lambda: nccl.chunked(True),
-            "ce_serial": lambda: symmetric.run(False),
-            "ce_overlap": lambda: symmetric.run(True),
+            'nccl_full': nccl.full_gather,
+            'nccl_chunked_overlap': lambda: nccl.chunked(True),
+            'ce_serial': lambda: symmetric.run(False),
+            'ce_overlap': lambda: symmetric.run(True),
         }
         samples = {label: [] for label in runs}
         for _ in range(args.repeats):
@@ -165,11 +185,11 @@ def main() -> None:
                 samples[label].append(benchmark(run, label, args.warmup, args.iters))
         if rank == 0:
             for label, times in samples.items():
-                print(f"{label:>20} {statistics.median(times):.3f} ms")
+                print(f'{label:>20} {statistics.median(times):.3f} ms')
     torch.cuda.synchronize()
     dist.barrier()
     dist.destroy_process_group()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

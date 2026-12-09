@@ -18,14 +18,25 @@ def _zigzag_layout(size, rank, block, device):
     cu_q = torch.tensor([0, block, 2 * block], device=device, dtype=torch.int32)
     cu_k = torch.tensor(
         [0, first_end * block, (first_end + second_end) * block],
-        device=device, dtype=torch.int32,
+        device=device,
+        dtype=torch.int32,
     )
     return prefix_blocks, cu_q, cu_k
 
 
 @torch.no_grad()
 def allgather_forward(
-    q, k, v, sinks, cu, group, *, groups, overlap, comm_stream, window_size=None,
+    q,
+    k,
+    v,
+    sinks,
+    cu,
+    group,
+    *,
+    groups,
+    overlap,
+    comm_stream,
+    window_size=None,
     stage_events=None,
 ):
     """Causal MHA on one sequence, with two mirrored token blocks on each rank.
@@ -61,7 +72,7 @@ def allgather_forward(
             if stage_events is not None:
                 start = torch.cuda.Event(enable_timing=True)
                 start.record()
-                stage_events[f"in{i}"] = (start, ready)
+                stage_events[f'in{i}'] = (start, ready)
             work = dist.all_gather_into_tensor(recv, send, group=group, async_op=True)
             work.wait()
             ready.record()
@@ -84,13 +95,20 @@ def allgather_forward(
             start = torch.cuda.Event(enable_timing=True)
             start.record()
         out, _ = myfa_varlen_sw_sinks_forward(
-            queries[i], kv[0], kv[1], cu_q, cu_k, block,
-            sinks=sink_groups[i], window_size=window_size, is_causal=True,
+            queries[i],
+            kv[0],
+            kv[1],
+            cu_q,
+            cu_k,
+            block,
+            sinks=sink_groups[i],
+            window_size=window_size,
+            is_causal=True,
         )
         if stage_events is not None:
             end = torch.cuda.Event(enable_timing=True)
             end.record()
-            stage_events[f"attn{i}"] = (start, end)
+            stage_events[f'attn{i}'] = (start, end)
         outputs.append(out)
         if not overlap and i + 1 < groups:
             comm_stream.wait_stream(compute_stream)

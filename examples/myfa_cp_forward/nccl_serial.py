@@ -22,8 +22,12 @@ class NcclKV:
         recv_len = k.size(0) if self.rank == 0 else k.size(0) // 2
         ops = []
         for src, dst in ((k, self.keys), (v, self.values)):
-            ops.extend((dist.P2POp(dist.isend, src[:send_len], self.peer, self.group),
-                        dist.P2POp(dist.irecv, dst[:recv_len], self.peer, self.group)))
+            ops.extend(
+                (
+                    dist.P2POp(dist.isend, src[:send_len], self.peer, self.group),
+                    dist.P2POp(dist.irecv, dst[:recv_len], self.peer, self.group),
+                )
+            )
         for work in dist.batch_isend_irecv(ops):
             work.wait()
         return tile_forward(q, k, v, self.keys, self.values, sinks, torch.empty_like(q), self.rank)

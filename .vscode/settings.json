@@ -5,6 +5,9 @@
     "**/mylws.code-workspace": true,
     "**/__pycache__": true
   },
+"[python]": {
+	"editor.defaultFormatter": "charliermarsh.ruff",
+},
   "[cpp]": {
     "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
     "editor.insertSpaces": true,

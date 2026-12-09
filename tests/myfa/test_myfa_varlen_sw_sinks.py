@@ -9,8 +9,14 @@ from myfa.myfa_varlen_sw_sinks import myfa_varlen_sw_sinks
 
 
 def ref_varlen_attn(
-    q, k, v, cu_seqlens_q, cu_seqlens_k,
-    sinks=None, is_causal=True, window_size=None,
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    sinks=None,
+    is_causal=True,
+    window_size=None,
 ):
     """Reference implementation for varlen GQA attention with SWA and sinks."""
     total_q, HQ, d = q.shape
@@ -42,7 +48,7 @@ def ref_varlen_attn(
         v_seq = v_seq.unsqueeze(2)  # [k_len, HK, 1, d]
 
         # [HK, groups, q_len, k_len]
-        logits = torch.einsum("qhgd,khgd->hgqk", q_seq.float(), k_seq.float()) * scaling
+        logits = torch.einsum('qhgd,khgd->hgqk', q_seq.float(), k_seq.float()) * scaling
 
         offset = k_len - q_len
         pos_keys = torch.arange(k_len, device=q.device)
@@ -51,10 +57,10 @@ def ref_varlen_attn(
         mask = torch.zeros(q_len, k_len, device=q.device)
         if is_causal:
             causal_mask = pos_keys[None, :] > pos_queries[:, None]
-            mask.masked_fill_(causal_mask, float("-inf"))
+            mask.masked_fill_(causal_mask, float('-inf'))
         if window_size is not None:
             too_old = pos_keys[None, :] < (pos_queries[:, None] - window_size + 1)
-            mask.masked_fill_(too_old, float("-inf"))
+            mask.masked_fill_(too_old, float('-inf'))
 
         logits = logits + mask[None, None, :, :]
 
@@ -69,7 +75,7 @@ def ref_varlen_attn(
         else:
             scores = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
 
-        out = torch.einsum("hgqk,khgd->qhgd", scores, v_seq.float())
+        out = torch.einsum('hgqk,khgd->qhgd', scores, v_seq.float())
         out = out.reshape(q_len, HQ, d).to(q.dtype)
         output[q_start:q_end] = out
 
@@ -80,13 +86,25 @@ CASES = [
     # causal, no SWA, no sinks
     dict(seqlens=[64], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=False),
     dict(seqlens=[128, 256], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=False),
-    dict(seqlens=[33, 1023, 3, 128], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=False),
-    dict(seqlens=[7, 13, 65, 129, 255], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=False),
+    dict(
+        seqlens=[33, 1023, 3, 128], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=False
+    ),
+    dict(
+        seqlens=[7, 13, 65, 129, 255],
+        HQ=4,
+        HK=4,
+        d=128,
+        is_causal=True,
+        window_size=None,
+        sinks=False,
+    ),
     dict(seqlens=[4096], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=False),
     # causal + sinks
     dict(seqlens=[64], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=True),
     dict(seqlens=[128, 256], HQ=8, HK=2, d=128, is_causal=True, window_size=None, sinks=True),
-    dict(seqlens=[33, 1023, 3, 128], HQ=12, HK=2, d=128, is_causal=True, window_size=None, sinks=True),
+    dict(
+        seqlens=[33, 1023, 3, 128], HQ=12, HK=2, d=128, is_causal=True, window_size=None, sinks=True
+    ),
     dict(seqlens=[17, 97, 503, 1], HQ=8, HK=2, d=128, is_causal=True, window_size=None, sinks=True),
     dict(seqlens=[4096], HQ=8, HK=2, d=128, is_causal=True, window_size=None, sinks=True),
     # causal + SWA
@@ -119,24 +137,41 @@ CASES = [
     dict(seqlens=[1, 1, 1, 1], HQ=4, HK=4, d=128, is_causal=True, window_size=None, sinks=True),
     # edge case: window_size >= seq_len
     dict(seqlens=[64], HQ=4, HK=4, d=128, is_causal=True, window_size=128, sinks=True),
-
     # kv longer than q (packed-CP zigzag Q chunk vs causal K prefix)
-    dict(seqlens=[256], seqlens_k=[1024], HQ=8, HK=2, d=128, is_causal=True, window_size=None, sinks=True),
-    dict(seqlens=[256], seqlens_k=[1024], HQ=8, HK=2, d=128, is_causal=True, window_size=128, sinks=True),
+    dict(
+        seqlens=[256],
+        seqlens_k=[1024],
+        HQ=8,
+        HK=2,
+        d=128,
+        is_causal=True,
+        window_size=None,
+        sinks=True,
+    ),
+    dict(
+        seqlens=[256],
+        seqlens_k=[1024],
+        HQ=8,
+        HK=2,
+        d=128,
+        is_causal=True,
+        window_size=128,
+        sinks=True,
+    ),
 ]
 
 
 def _case_tag(c):
     ws = c['window_size']
-    ws_str = f"sw{ws}" if ws is not None else "causal" if c['is_causal'] else "full"
-    tag = f"hq{c['HQ']}hk{c['HK']}d{c['d']}_{ws_str}"
+    ws_str = f'sw{ws}' if ws is not None else 'causal' if c['is_causal'] else 'full'
+    tag = f'hq{c["HQ"]}hk{c["HK"]}d{c["d"]}_{ws_str}'
     if c['sinks']:
-        tag += "_sink"
-    tag += f"_seqs{'x'.join(str(s) for s in c['seqlens'][:3])}"
+        tag += '_sink'
+    tag += f'_seqs{"x".join(str(s) for s in c["seqlens"][:3])}'
     if len(c['seqlens']) > 3:
-        tag += "..."
+        tag += '...'
     if 'seqlens_k' in c:
-        tag += f"_kv{'x'.join(str(s) for s in c['seqlens_k'][:3])}"
+        tag += f'_kv{"x".join(str(s) for s in c["seqlens_k"][:3])}'
     return tag
 
 
@@ -154,13 +189,13 @@ def _make_inputs(seqlens, HQ, HK, d, seqlens_k=None, dtype=torch.float16):
     total_k = cu_seqlens_k[-1]
 
     rng = torch.Generator(device='cuda').manual_seed(1919810)
-    q = torch.randn(total_q, HQ, d, generator=rng, device="cuda", dtype=dtype)
-    k = torch.randn(total_k, HK, d, generator=rng, device="cuda", dtype=dtype)
-    v = torch.randn(total_k, HK, d, generator=rng, device="cuda", dtype=dtype)
-    sinks = torch.randn(HQ, generator=rng, device="cuda", dtype=dtype)
+    q = torch.randn(total_q, HQ, d, generator=rng, device='cuda', dtype=dtype)
+    k = torch.randn(total_k, HK, d, generator=rng, device='cuda', dtype=dtype)
+    v = torch.randn(total_k, HK, d, generator=rng, device='cuda', dtype=dtype)
+    sinks = torch.randn(HQ, generator=rng, device='cuda', dtype=dtype)
 
-    cu_seqlens_q_t = torch.tensor(cu_seqlens_q, dtype=torch.int32, device="cuda")
-    cu_seqlens_k_t = torch.tensor(cu_seqlens_k, dtype=torch.int32, device="cuda")
+    cu_seqlens_q_t = torch.tensor(cu_seqlens_q, dtype=torch.int32, device='cuda')
+    cu_seqlens_k_t = torch.tensor(cu_seqlens_k, dtype=torch.int32, device='cuda')
     max_seqlen = max(seqlens)
 
     return q, k, v, sinks, cu_seqlens_q_t, cu_seqlens_k_t, max_seqlen
@@ -174,7 +209,7 @@ def _check(tag, a, b, atol_avg=0.01, atol_max=0.05):
     assert mx < atol_max, f'{tag} max {mx} >= {atol_max}'
 
 
-@pytest.mark.parametrize("case", CASES, ids=[_case_tag(c) for c in CASES])
+@pytest.mark.parametrize('case', CASES, ids=[_case_tag(c) for c in CASES])
 def test_fwd_bwd(case):
     """验证 varlen attention 的 forward 和 Q/K/V/sinks 梯度。"""
     seqlens = case['seqlens']
@@ -185,7 +220,8 @@ def test_fwd_bwd(case):
     has_sinks = case['sinks']
 
     q, k, v, sinks_val, cu_seqlens_q, cu_seqlens_k, max_seqlen = _make_inputs(
-        seqlens, HQ, HK, d, seqlens_k=seqlens_k, dtype=torch.float16)
+        seqlens, HQ, HK, d, seqlens_k=seqlens_k, dtype=torch.float16
+    )
     max_seqlen_k = max(seqlens_k if seqlens_k is not None else seqlens)
 
     sinks_arg = sinks_val if has_sinks else None
@@ -196,8 +232,16 @@ def test_fwd_bwd(case):
         k_ref = k.detach().clone().requires_grad_(True)
         v_ref = v.detach().clone().requires_grad_(True)
         sinks_ref = sinks_val.detach().clone().requires_grad_(True) if has_sinks else None
-        ref_o = ref_varlen_attn(q_ref, k_ref, v_ref, cu_seqlens_q, cu_seqlens_k,
-                                sinks=sinks_ref, is_causal=is_causal, window_size=window_size)
+        ref_o = ref_varlen_attn(
+            q_ref,
+            k_ref,
+            v_ref,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            sinks=sinks_ref,
+            is_causal=is_causal,
+            window_size=window_size,
+        )
         dO = torch.rand_like(ref_o)
         ref_o.backward(dO)
     ref_dQ = q_ref.grad
@@ -212,8 +256,17 @@ def test_fwd_bwd(case):
         v_my = v.detach().clone().requires_grad_(True)
         sinks_my = sinks_val.detach().clone().requires_grad_(True) if has_sinks else None
         my_o = myfa_varlen_sw_sinks(
-            q_my, k_my, v_my, cu_seqlens_q, cu_seqlens_k, max_seqlen, max_seqlen_k,
-            sinks=sinks_my, is_causal=is_causal, window_size=window_size)
+            q_my,
+            k_my,
+            v_my,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen,
+            max_seqlen_k,
+            sinks=sinks_my,
+            is_causal=is_causal,
+            window_size=window_size,
+        )
         my_o.backward(dO)
     my_dQ = q_my.grad
     my_dK = k_my.grad

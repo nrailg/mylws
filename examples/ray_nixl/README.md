@@ -4,10 +4,10 @@ Producer 和 Consumer 是共享一张 GPU 的两个 Ray Actor。Driver 转交引
 
 ```python
 # Producer 发布；引用包在字典里，避免 Ray 自动解引用。
-return {"ref": ray.put(payload, _tensor_transport="nixl")}
+return {'ref': ray.put(payload, _tensor_transport='nixl')}
 
 # Consumer 获取。
-payload = ray.get(envelope["ref"])
+payload = ray.get(envelope['ref'])
 ```
 
 需要 Linux、CUDA PyTorch、2 CPU 和 1 GPU。从仓库根目录运行：

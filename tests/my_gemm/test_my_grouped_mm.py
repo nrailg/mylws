@@ -12,7 +12,7 @@ def _assert_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize(
-    ("tokens", "in_features", "out_features", "ends"),
+    ('tokens', 'in_features', 'out_features', 'ends'),
     [
         (147, 64, 128, [5, 5, 136, 147]),
         (1024, 64, 192, [0, 131, 131, 1024]),
@@ -23,24 +23,26 @@ def _assert_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
         (0, 32, 64, [0, 0, 0, 0]),
     ],
     ids=[
-        "ragged-tiles",
-        "partial-n-tile",
-        "aligned-tiles-with-empty-experts",
-        "512-experts-with-empty-groups",
-        "narrow-projection",
-        "wide-projection",
-        "empty-input",
+        'ragged-tiles',
+        'partial-n-tile',
+        'aligned-tiles-with-empty-experts',
+        '512-experts-with-empty-groups',
+        'narrow-projection',
+        'wide-projection',
+        'empty-input',
     ],
 )
 def test_grouped_linear(tokens: int, in_features: int, out_features: int, ends: list[int]) -> None:
     """用逐 expert 的 FP32 Linear 核对 2D 输入、3D 权重的输出及两侧梯度。"""
     torch.manual_seed(123)
-    x = torch.randn(tokens, in_features, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(tokens, in_features, device='cuda', dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(
         (len(ends), out_features, in_features),
-        device="cuda", dtype=torch.bfloat16, requires_grad=True,
+        device='cuda',
+        dtype=torch.bfloat16,
+        requires_grad=True,
     )
-    offs = torch.tensor(ends, device="cuda", dtype=torch.int32)
+    offs = torch.tensor(ends, device='cuda', dtype=torch.int32)
     y = my_grouped_mm(x, w.mT.contiguous(), offs=offs)
     dy = torch.randn_like(y)
     y.backward(dy)
@@ -62,19 +64,19 @@ def test_grouped_linear(tokens: int, in_features: int, out_features: int, ends: 
 
 
 def test_noncontiguous_weight() -> None:
-    x = torch.empty(9, 48, device="cuda", dtype=torch.bfloat16)
-    w = torch.empty(2, 72, 48, device="cuda", dtype=x.dtype)
-    offs = torch.tensor([3, 9], device="cuda", dtype=torch.int32)
-    with pytest.raises(AssertionError, match="mat_b must be contiguous"):
+    x = torch.empty(9, 48, device='cuda', dtype=torch.bfloat16)
+    w = torch.empty(2, 72, 48, device='cuda', dtype=x.dtype)
+    offs = torch.tensor([3, 9], device='cuda', dtype=torch.int32)
+    with pytest.raises(AssertionError, match='mat_b must be contiguous'):
         my_grouped_mm(x, w.mT, offs=offs)
 
 
 def test_grid_y_limit() -> None:
     """单个 expert 的 M tile 数决定 grid.y。"""
     tokens = 65_535 * 128
-    x = torch.ones((tokens + 1, 8), device="cuda", dtype=torch.bfloat16)
-    b = torch.ones((1, 8, 8), device="cuda", dtype=x.dtype)
-    offs = torch.tensor([tokens], device="cuda", dtype=torch.int32)
+    x = torch.ones((tokens + 1, 8), device='cuda', dtype=torch.bfloat16)
+    b = torch.ones((1, 8, 8), device='cuda', dtype=x.dtype)
+    offs = torch.tensor([tokens], device='cuda', dtype=torch.int32)
     assert (my_grouped_mm(x[:tokens], b, offs=offs) == 8).all()
-    with pytest.raises(RuntimeError, match=r"grid\.y must be <= 65535"):
+    with pytest.raises(RuntimeError, match=r'grid\.y must be <= 65535'):
         my_grouped_mm(x, b, offs=offs + 1)

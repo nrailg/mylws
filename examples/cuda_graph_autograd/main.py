@@ -6,8 +6,8 @@ def fn(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def main() -> None:
-    assert torch.cuda.device_count() >= 1, "This example requires one CUDA GPU"
-    device = torch.device("cuda:0")
+    assert torch.cuda.device_count() >= 1, 'This example requires one CUDA GPU'
+    device = torch.device('cuda:0')
 
     sample_x = torch.ones(8, device=device, requires_grad=True)
     sample_weight = torch.ones_like(sample_x, requires_grad=True)
@@ -40,8 +40,8 @@ def main() -> None:
         optimizer.step()
         eager_optimizer.step()
         torch.testing.assert_close(weight, eager_weight)
-        print(f"step {step}: loss={loss.item():.6f}, output and gradients match eager")
+        print(f'step {step}: loss={loss.item():.6f}, output and gradients match eager')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

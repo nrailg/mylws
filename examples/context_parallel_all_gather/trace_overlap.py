@@ -19,49 +19,53 @@ def duration(intervals: list[tuple[float, float]]) -> float:
 
 
 def summarize(path: Path) -> dict:
-    with gzip.open(path, "rt") as stream:
-        events = json.load(stream)["traceEvents"]
-    kernels = [event for event in events if event.get("cat") == "kernel"]
+    with gzip.open(path, 'rt') as stream:
+        events = json.load(stream)['traceEvents']
+    kernels = [event for event in events if event.get('cat') == 'kernel']
     gather = [
-        (event["ts"], event["ts"] + event["dur"])
+        (event['ts'], event['ts'] + event['dur'])
         for event in kernels
-        if "nccl" in event["name"].lower() and "allgather" in event["name"].lower()
+        if 'nccl' in event['name'].lower() and 'allgather' in event['name'].lower()
     ]
     compute = [
-        (event["ts"], event["ts"] + event["dur"])
+        (event['ts'], event['ts'] + event['dur'])
         for event in kernels
-        if "flash" in event["name"].lower() and "nccl" not in event["name"].lower()
+        if 'flash' in event['name'].lower() and 'nccl' not in event['name'].lower()
     ]
-    assert gather and compute, f"Missing AllGather or FlashAttention GPU kernels: {path}"
+    assert gather and compute, f'Missing AllGather or FlashAttention GPU kernels: {path}'
     gather_union = merge_intervals(gather)
     compute_union = merge_intervals(compute)
-    intersection = merge_intervals([
-        (max(a, c), min(b, d))
-        for a, b in gather_union
-        for c, d in compute_union
-        if max(a, c) < min(b, d)
-    ])
+    intersection = merge_intervals(
+        [
+            (max(a, c), min(b, d))
+            for a, b in gather_union
+            for c, d in compute_union
+            if max(a, c) < min(b, d)
+        ]
+    )
     gather_us, compute_us, overlap_us = map(duration, (gather_union, compute_union, intersection))
     return {
-        "trace": path.name,
-        "allgather_kernels": len(gather),
-        "allgather_us": round(gather_us, 2),
-        "attention_us": round(compute_us, 2),
-        "overlap_us": round(overlap_us, 2),
-        "overlap_percent": round(100 * overlap_us / gather_us, 2),
-        "exposed_allgather_us": round(gather_us - overlap_us, 2),
+        'trace': path.name,
+        'allgather_kernels': len(gather),
+        'allgather_us': round(gather_us, 2),
+        'attention_us': round(compute_us, 2),
+        'overlap_us': round(overlap_us, 2),
+        'overlap_percent': round(100 * overlap_us / gather_us, 2),
+        'exposed_allgather_us': round(gather_us - overlap_us, 2),
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="统计 GPU kernel 时间区间的交集，不代表有效传输带宽")
-    parser.add_argument("directory", type=Path)
+    parser = argparse.ArgumentParser(
+        description='统计 GPU kernel 时间区间的交集，不代表有效传输带宽'
+    )
+    parser.add_argument('directory', type=Path)
     args = parser.parse_args()
-    paths = sorted(args.directory.glob("*.json.gz"))
+    paths = sorted(args.directory.glob('*.json.gz'))
     assert paths, args.directory
     for path in paths:
         print(json.dumps(summarize(path)))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

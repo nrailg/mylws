@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Tencent Inc. All rights reserved.
 """Chunked EP with asynchronous exchanges and streaming weighted reduction."""
+
 from __future__ import annotations
 
 import weakref
@@ -17,7 +18,7 @@ ExpertFn = Callable[..., torch.Tensor]
 
 def _chunk_sizes(num_tokens: int, num_chunks: int) -> tuple[int, ...]:
     if isinstance(num_chunks, bool) or not isinstance(num_chunks, int) or num_chunks < 2:
-        raise ValueError("num_chunks must be an integer >= 2")
+        raise ValueError('num_chunks must be an integer >= 2')
     size, remainder = divmod(num_tokens, num_chunks)
     return tuple(size + (i < remainder) for i in range(num_chunks))
 
@@ -135,22 +136,25 @@ class _ChunkedExperts(torch.autograd.Function):
         def reduce(i: int) -> None:
             projected = combined[i].wait().index_select(0, routes[i].inverse).to(rows.dtype)
             combined[i] = None
-            probs = weights[offsets[i]:offsets[i + 1]]
+            probs = weights[offsets[i] : offsets[i + 1]]
             saved_start = len(saved)
-            with torch.set_grad_enabled(needs_grad), torch.autograd.graph.saved_tensors_hooks(
-                pack, unpack
+            with (
+                torch.set_grad_enabled(needs_grad),
+                torch.autograd.graph.saved_tensors_hooks(pack, unpack),
             ):
                 if needs_grad:
                     anchor = rows.new_empty(0, requires_grad=True)
                     projected = _ExpertInput.apply(projected.detach(), anchor)
                     probs = (
                         _ExpertInput.apply(probs.detach(), anchor)
-                        if weights.requires_grad else probs.detach()
+                        if weights.requires_grad
+                        else probs.detach()
                     )
                 if (
-                    fused_reduce and projected.is_cuda and
-                    projected.dtype in (torch.bfloat16, torch.float32) and
-                    probs.dtype == torch.float32
+                    fused_reduce
+                    and projected.is_cuda
+                    and projected.dtype in (torch.bfloat16, torch.float32)
+                    and probs.dtype == torch.float32
                 ):
                     from gpatch_v4.kernel.triton.moe_slots import (
                         weighted_reduce_contiguous,
@@ -162,10 +166,11 @@ class _ChunkedExperts(torch.autograd.Function):
                 if needs_grad:
                     edges = tuple(
                         torch.autograd.graph.get_gradient_edge(p)
-                        for p in (projected, probs) if p.requires_grad
+                        for p in (projected, probs)
+                        if p.requires_grad
                     )
                     reduce_graphs.append((torch.autograd.graph.get_gradient_edge(reduced), edges))
-            output[offsets[i]:offsets[i + 1]].copy_(reduced.detach())
+            output[offsets[i] : offsets[i + 1]].copy_(reduced.detach())
             saved_ranges[i].append((saved_start, len(saved)))
 
         pending[0] = dispatch(0)
@@ -175,26 +180,34 @@ class _ChunkedExperts(torch.autograd.Function):
             local_rows = pending[i].wait()
             pending[i] = None
             saved_start = len(saved)
-            with torch.profiler.record_function("chunked_ep::forward_experts"), torch.autocast(
-                device_type=rows.device.type,
-                enabled=False,
+            with (
+                torch.profiler.record_function('chunked_ep::forward_experts'),
+                torch.autocast(
+                    device_type=rows.device.type,
+                    enabled=False,
+                ),
             ):
                 if needs_grad:
                     # Bridge nested saved tensors to the outer checkpoint/offload hooks.
-                    with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(
-                        pack, unpack
+                    with (
+                        torch.enable_grad(),
+                        torch.autograd.graph.saved_tensors_hooks(pack, unpack),
                     ):
                         anchor = rows.new_empty(0, requires_grad=True)
                         leaves = (
-                            _ExpertInput.apply(local_rows.detach(), anchor), *(
+                            _ExpertInput.apply(local_rows.detach(), anchor),
+                            *(
                                 _ExpertInput.apply(p.detach(), anchor)
-                                if p.requires_grad else p.detach() for p in params
-                            )
+                                if p.requires_grad
+                                else p.detach()
+                                for p in params
+                            ),
                         )
                         local_output = expert_fn(leaves[0], layouts[i], *leaves[1:])
                         edges = tuple(
                             torch.autograd.graph.get_gradient_edge(p)
-                            for p in leaves if p.requires_grad
+                            for p in leaves
+                            if p.requires_grad
                         )
                         graphs.append((torch.autograd.graph.get_gradient_edge(local_output), edges))
                 else:
@@ -226,12 +239,13 @@ class _ChunkedExperts(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor) -> tuple:
         keep_graph = torch._C._autograd._get_current_graph_task_keep_graph()
         saved = ctx.saved_tensors
-        ctx.active_saved = list(saved[:ctx.saved_count])
-        route_tensors = saved[ctx.saved_count:-1]
+        ctx.active_saved = list(saved[: ctx.saved_count])
+        route_tensors = saved[ctx.saved_count : -1]
         routes = [
             _Route(
                 route_tensors[3 * i], route_tensors[3 * i + 1], send, recv, route_tensors[3 * i + 2]
-            ) for i, (send, recv) in enumerate(ctx.route_splits)
+            )
+            for i, (send, recv) in enumerate(ctx.route_splits)
         ]
         del saved, route_tensors
         if not keep_graph:
@@ -247,11 +261,11 @@ class _ChunkedExperts(torch.autograd.Function):
             grads = torch.autograd.grad(
                 output_edge,
                 edges,
-                grad_output[ctx.offsets[i]:ctx.offsets[i + 1]],
+                grad_output[ctx.offsets[i] : ctx.offsets[i + 1]],
                 retain_graph=keep_graph,
             )
             if train_weights:
-                grad_weights[ctx.offsets[i]:ctx.offsets[i + 1]].copy_(grads[1])
+                grad_weights[ctx.offsets[i] : ctx.offsets[i + 1]].copy_(grads[1])
             route = routes[i]
             return _exchange(grads[0][route.order], route.send, route.recv, ctx.group)
 
@@ -261,7 +275,7 @@ class _ChunkedExperts(torch.autograd.Function):
             torch.sum(
                 chunk.view(ctx.sizes[i], ctx.top_k, grad_output.shape[1]),
                 dim=1,
-                out=grad_rows[ctx.offsets[i]:ctx.offsets[i + 1]],
+                out=grad_rows[ctx.offsets[i] : ctx.offsets[i + 1]],
             )
 
         pending[0] = dispatch(0)
@@ -271,7 +285,7 @@ class _ChunkedExperts(torch.autograd.Function):
             local_grad = pending[i].wait()
             pending[i] = None
             output_edge, edges = ctx.graphs[i]
-            with torch.profiler.record_function("chunked_ep::backward_experts"):
+            with torch.profiler.record_function('chunked_ep::backward_experts'):
                 grads = torch.autograd.grad(
                     output_edge, edges, local_grad, allow_unused=True, retain_graph=keep_graph
                 )
@@ -319,7 +333,7 @@ class _WeightedReduce(torch.autograd.Function):
             del weighted
         ctx.save_for_backward(
             output if ctx.needs_input_grad[1] else None,
-            weights if ctx.needs_input_grad[0] else None
+            weights if ctx.needs_input_grad[0] else None,
         )
         ctx.shape = (n, top_k, output.shape[-1])
         ctx.output_dtype, ctx.weight_dtype = output.dtype, weights.dtype
@@ -332,10 +346,12 @@ class _WeightedReduce(torch.autograd.Function):
         output, weights = ctx.saved_tensors
         n, top_k, hidden = ctx.shape
         rows = None if output is None else output.view(n, top_k, hidden)
-        grad_rows = grad.new_empty(ctx.shape,
-                                   dtype=ctx.output_dtype) if ctx.needs_input_grad[0] else None
-        grad_weights = grad.new_empty((n, top_k),
-                                      dtype=ctx.weight_dtype) if ctx.needs_input_grad[1] else None
+        grad_rows = (
+            grad.new_empty(ctx.shape, dtype=ctx.output_dtype) if ctx.needs_input_grad[0] else None
+        )
+        grad_weights = (
+            grad.new_empty((n, top_k), dtype=ctx.weight_dtype) if ctx.needs_input_grad[1] else None
+        )
         dtype = torch.promote_types(ctx.output_dtype, ctx.weight_dtype)
         for start, end in ((0, ctx.split), (ctx.split, n)):
             incoming = grad[start:end, None, :].to(dtype)
@@ -403,14 +419,18 @@ def chunked_ep(
     ValueError
         If routing shapes or dtypes do not match the contract.
     """
-    if hidden_states.ndim != 2 or expert_indices.ndim != 2 or routing_weights.shape != expert_indices.shape:
-        raise ValueError("chunked_ep expects hidden [N,H] and indices/weights [N,K]")
+    if (
+        hidden_states.ndim != 2
+        or expert_indices.ndim != 2
+        or routing_weights.shape != expert_indices.shape
+    ):
+        raise ValueError('chunked_ep expects hidden [N,H] and indices/weights [N,K]')
     if expert_indices.shape[0] != hidden_states.shape[0] or expert_indices.shape[1] == 0:
-        raise ValueError("chunked_ep requires matching token counts and positive top-k")
+        raise ValueError('chunked_ep requires matching token counts and positive top-k')
     if expert_indices.dtype != torch.int64 or not routing_weights.is_floating_point():
-        raise ValueError("chunked_ep requires int64 indices and floating-point routing weights")
+        raise ValueError('chunked_ep requires int64 indices and floating-point routing weights')
     if num_local_experts <= 0:
-        raise ValueError("num_local_experts must be positive")
+        raise ValueError('num_local_experts must be positive')
     output = _ChunkedExperts.apply(
         hidden_states,
         expert_indices.reshape(-1),
@@ -419,9 +439,11 @@ def chunked_ep(
         num_local_experts,
         group,
         expert_fn,
-        torch.is_grad_enabled() and (
-            hidden_states.requires_grad or routing_weights.requires_grad or
-            any(p.requires_grad for p in parameters)
+        torch.is_grad_enabled()
+        and (
+            hidden_states.requires_grad
+            or routing_weights.requires_grad
+            or any(p.requires_grad for p in parameters)
         ),
         prepare_fn,
         fused_reduce,

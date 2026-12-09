@@ -17,7 +17,9 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+    hidden_states = hidden_states[:, :, None, :, :].expand(
+        batch, num_key_value_heads, n_rep, slen, head_dim
+    )
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
@@ -31,7 +33,7 @@ def ref_attn(q, k, v, mask, scaling, sink=None, num_key_value_groups=1):
     attn_weights = torch.matmul(q, key_states.transpose(2, 3)) * scaling
 
     if mask is not None:
-        causal_mask = mask[:, :, :, :key_states.shape[-2]]
+        causal_mask = mask[:, :, :, : key_states.shape[-2]]
         if causal_mask.dtype == torch.bool:
             min_dtype = torch.finfo(q.dtype).min
             causal_mask = torch.where(causal_mask, 0.0, min_dtype).to(q.dtype)
@@ -39,14 +41,12 @@ def ref_attn(q, k, v, mask, scaling, sink=None, num_key_value_groups=1):
 
     # Attention sink: append learnable logit column before softmax
     if sink is not None:
-        sink_logits = sink.reshape(1, -1, 1, 1).expand(
-            bsz, -1, q_len, -1
-        )
+        sink_logits = sink.reshape(1, -1, 1, 1).expand(bsz, -1, q_len, -1)
         attn_weights = torch.cat([attn_weights, sink_logits], dim=-1)
 
-    attn_weights = torch.nn.functional.softmax(
-        attn_weights, dim=-1, dtype=torch.float32
-    ).to(q.dtype)
+    attn_weights = torch.nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
+        q.dtype
+    )
 
     # Drop the virtual sink column after softmax
     if sink is not None:
@@ -63,11 +63,11 @@ def ref_attn(q, k, v, mask, scaling, sink=None, num_key_value_groups=1):
 # Production config: HQ=24, HK=2, D=256, window_size=512 (SWA layers)
 CASES = [
     # 全 causal（对应 full causal mask 层，sliding_window=262144）
-    dict(b=2, HQ=12, HK=2, s=256,  d=128, window_size=None),
-    dict(b=2, HQ=12, HK=2, s=512,  d=128, window_size=None),
+    dict(b=2, HQ=12, HK=2, s=256, d=128, window_size=None),
+    dict(b=2, HQ=12, HK=2, s=512, d=128, window_size=None),
     dict(b=2, HQ=12, HK=2, s=1024, d=128, window_size=None),
     # SWA（对应 sliding window causal mask 层，sliding_window=512）
-    dict(b=2, HQ=12, HK=2, s=512,  d=128, window_size=512),
+    dict(b=2, HQ=12, HK=2, s=512, d=128, window_size=512),
     dict(b=2, HQ=12, HK=2, s=1024, d=128, window_size=512),
     dict(b=2, HQ=12, HK=2, s=2048, d=128, window_size=512),
     # MHA (groups=1)
@@ -77,30 +77,26 @@ CASES = [
     dict(b=2, HQ=12, HK=2, s=512, d=64, window_size=None),
     dict(b=2, HQ=12, HK=2, s=512, d=64, window_size=512),
     # D=256（实际 head_dim）
-    dict(b=2, HQ=24, HK=2, s=512,  d=256, window_size=None),
+    dict(b=2, HQ=24, HK=2, s=512, d=256, window_size=None),
     dict(b=2, HQ=24, HK=2, s=1024, d=256, window_size=512),
     # no sinks
-    dict(b=2, HQ=12, HK=2, s=512,  d=128, window_size=None,  sinks=False),
-    dict(b=2, HQ=12, HK=2, s=1024, d=128, window_size=512,   sinks=False),
-    dict(b=2, HQ=24, HK=2, s=512,  d=256, window_size=None,  sinks=False),
+    dict(b=2, HQ=12, HK=2, s=512, d=128, window_size=None, sinks=False),
+    dict(b=2, HQ=12, HK=2, s=1024, d=128, window_size=512, sinks=False),
+    dict(b=2, HQ=24, HK=2, s=512, d=256, window_size=None, sinks=False),
     # KV cache longer than Q (right-aligned causal mask)
     dict(b=2, HQ=12, HK=2, lq=256, lk=1024, d=128, window_size=None),
     # per-batch q_offsets
-    dict(b=2, HQ=12, HK=2, lq=256, lk=256, d=128, window_size=None,
-         q_offsets=[0, 128]),
-    dict(b=2, HQ=12, HK=2, lq=256, lk=256, d=128, window_size=None,
-         q_offsets=[64, 192]),
-    dict(b=2, HQ=12, HK=2, lq=192, lk=1024, d=128, window_size=None,
-         q_offsets=[512, 832]),
-    dict(b=2, HQ=12, HK=2, lq=256, lk=1024, d=128, window_size=512,
-         q_offsets=[256, 768]),
-    dict(b=2, HQ=12, HK=2, lq=256, lk=256, d=128, window_size=None,
-         q_offsets=[0, 64], sinks=False),
+    dict(b=2, HQ=12, HK=2, lq=256, lk=256, d=128, window_size=None, q_offsets=[0, 128]),
+    dict(b=2, HQ=12, HK=2, lq=256, lk=256, d=128, window_size=None, q_offsets=[64, 192]),
+    dict(b=2, HQ=12, HK=2, lq=192, lk=1024, d=128, window_size=None, q_offsets=[512, 832]),
+    dict(b=2, HQ=12, HK=2, lq=256, lk=1024, d=128, window_size=512, q_offsets=[256, 768]),
+    dict(b=2, HQ=12, HK=2, lq=256, lk=256, d=128, window_size=None, q_offsets=[0, 64], sinks=False),
 ]
 
 
-def _make_inputs(b, HQ, HK, d, window_size, s=None, lq=None, lk=None,
-                  q_offsets=None, dtype=torch.float16):
+def _make_inputs(
+    b, HQ, HK, d, window_size, s=None, lq=None, lk=None, q_offsets=None, dtype=torch.float16
+):
     """Generate BSHD tensors + BHSD mask for ref_attn."""
     if s is not None:
         lq = s
@@ -113,42 +109,42 @@ def _make_inputs(b, HQ, HK, d, window_size, s=None, lq=None, lk=None,
 
     col_idx = torch.arange(lk, device='cuda')
     if q_offsets is not None:
-        mask = torch.full((b, 1, lq, lk), float("-inf"), device='cuda', dtype=dtype)
+        mask = torch.full((b, 1, lq, lk), float('-inf'), device='cuda', dtype=dtype)
         for bi in range(b):
             row_idx = torch.arange(lq, device='cuda') + q_offsets[bi]
             valid = col_idx[None, :] <= row_idx[:, None]
             mask[bi, 0].masked_fill_(valid, 0.0)
             if window_size is not None:
                 too_old = col_idx[None, :] < (row_idx[:, None] - window_size + 1)
-                mask[bi, 0].masked_fill_(too_old, float("-inf"))
+                mask[bi, 0].masked_fill_(too_old, float('-inf'))
     else:
         offset = lk - lq
         row_idx = torch.arange(lq, device='cuda').unsqueeze(1) + offset
-        mask = torch.full((b, 1, lq, lk), float("-inf"), device='cuda', dtype=dtype)
+        mask = torch.full((b, 1, lq, lk), float('-inf'), device='cuda', dtype=dtype)
         mask.masked_fill_((col_idx[None, :] <= row_idx).unsqueeze(0).unsqueeze(0), 0.0)
         if window_size is not None:
             too_old = col_idx[None, :] < (row_idx - window_size + 1)
-            mask.masked_fill_(too_old.unsqueeze(0).unsqueeze(0), float("-inf"))
+            mask.masked_fill_(too_old.unsqueeze(0).unsqueeze(0), float('-inf'))
 
     rng = torch.Generator(device='cuda').manual_seed(1919810)
-    q = torch.randn(b, lq, HQ, d, generator=rng, device="cuda", dtype=dtype)
-    k = torch.randn(b, lk, HK, d, generator=rng, device="cuda", dtype=dtype)
-    v = torch.randn(b, lk, HK, d, generator=rng, device="cuda", dtype=dtype)
+    q = torch.randn(b, lq, HQ, d, generator=rng, device='cuda', dtype=dtype)
+    k = torch.randn(b, lk, HK, d, generator=rng, device='cuda', dtype=dtype)
+    v = torch.randn(b, lk, HK, d, generator=rng, device='cuda', dtype=dtype)
     return q, k, v, mask, scaling, groups
 
 
 def _case_tag(c):
     ws = c['window_size']
-    ws_str = f"sw{ws}" if ws is not None else "causal"
+    ws_str = f'sw{ws}' if ws is not None else 'causal'
     if 's' in c:
-        seq_str = f"s{c['s']}"
+        seq_str = f's{c["s"]}'
     else:
-        seq_str = f"lq{c['lq']}lk{c['lk']}"
-    tag = f"b{c['b']}hq{c['HQ']}hkv{c['HK']}{seq_str}d{c['d']}_{ws_str}"
+        seq_str = f'lq{c["lq"]}lk{c["lk"]}'
+    tag = f'b{c["b"]}hq{c["HQ"]}hkv{c["HK"]}{seq_str}d{c["d"]}_{ws_str}'
     if not c.get('sinks', True):
-        tag += "_nosink"
+        tag += '_nosink'
     if 'q_offsets' in c:
-        tag += f"_off{'x'.join(str(o) for o in c['q_offsets'])}"
+        tag += f'_off{"x".join(str(o) for o in c["q_offsets"])}'
     return tag
 
 
@@ -168,7 +164,7 @@ def _bhsd_to_bshd(x):
     return x.transpose(1, 2)
 
 
-@pytest.mark.parametrize("case", CASES, ids=[_case_tag(c) for c in CASES])
+@pytest.mark.parametrize('case', CASES, ids=[_case_tag(c) for c in CASES])
 def test_fwd_bwd(case):
     """验证定长 attention 的 forward 和 Q/K/V/sinks 梯度。"""
     case_inputs = {k: v for k, v in case.items() if k not in ('sinks', 'q_offsets')}
@@ -193,7 +189,12 @@ def test_fwd_bwd(case):
         if has_sinks:
             sink_ag = sink.detach().requires_grad_(True)
         ref_o_bhsd = ref_attn(
-            q_ag, k_ag, v_ag, mask, scaling, sink=sink_ag,
+            q_ag,
+            k_ag,
+            v_ag,
+            mask,
+            scaling,
+            sink=sink_ag,
             num_key_value_groups=groups,
         )
         ref_o = _bhsd_to_bshd(ref_o_bhsd).contiguous()
@@ -211,9 +212,15 @@ def test_fwd_bwd(case):
     else:
         q_offsets_t = torch.empty(b_size, dtype=torch.int32, device='cuda')
     fwd_kernel = myfa_sw_sinks_fwd.compile(
-        HQ=HQ, HK=HK, D=d, scaling=scaling,
-        is_causal=True, window_size=window_size,
-        has_sinks=has_sinks, has_q_offsets=has_q_offsets, dtype=dt,
+        HQ=HQ,
+        HK=HK,
+        D=d,
+        scaling=scaling,
+        is_causal=True,
+        window_size=window_size,
+        has_sinks=has_sinks,
+        has_q_offsets=has_q_offsets,
+        dtype=dt,
     )
     my_o, my_lse = fwd_kernel(q, k, v, sink_kernel, q_offsets_t)
 
@@ -222,18 +229,31 @@ def test_fwd_bwd(case):
     my_delta = bwd_pre_kernel(my_o, dO)
 
     bwd_kernel = myfa_sw_sinks_bwd.compile(
-        HQ=HQ, HK=HK, D=d, scaling=scaling,
-        is_causal=True, window_size=window_size,
-        has_q_offsets=has_q_offsets, dtype=dt,
+        HQ=HQ,
+        HK=HK,
+        D=d,
+        scaling=scaling,
+        is_causal=True,
+        window_size=window_size,
+        has_q_offsets=has_q_offsets,
+        dtype=dt,
     )
     my_dQ = torch.zeros_like(q, dtype=torch.float32)
     my_dK = torch.zeros(
-        b_size, k.shape[1], HK, d,
-        dtype=torch.float32, device='cuda',
+        b_size,
+        k.shape[1],
+        HK,
+        d,
+        dtype=torch.float32,
+        device='cuda',
     )
     my_dV = torch.zeros(
-        b_size, v.shape[1], HK, d,
-        dtype=torch.float32, device='cuda',
+        b_size,
+        v.shape[1],
+        HK,
+        d,
+        dtype=torch.float32,
+        device='cuda',
     )
     bwd_kernel(q, k, v, q_offsets_t, my_lse, dO, my_delta, my_dQ, my_dK, my_dV)
     my_dQ = my_dQ.to(dt)
@@ -241,7 +261,7 @@ def test_fwd_bwd(case):
     my_dV = my_dV.to(dt)
 
     tag = _case_tag(case)
-    _check(f'[{tag}] O',  my_o,  ref_o)
+    _check(f'[{tag}] O', my_o, ref_o)
     _check(f'[{tag}] dQ', my_dQ, ref_dQ)
     _check(f'[{tag}] dK', my_dK, ref_dK)
     _check(f'[{tag}] dV', my_dV, ref_dV)
@@ -271,14 +291,20 @@ def test_fwd_sft_cp_shape_q_offsets_smoke():
     q_offsets = torch.tensor([0, lk - lq], dtype=torch.int32, device='cuda')
 
     fwd_kernel = myfa_sw_sinks_fwd.compile(
-        HQ=HQ, HK=HK, D=d, scaling=scaling,
-        is_causal=True, window_size=None,
-        has_sinks=True, has_q_offsets=True, dtype=dt,
+        HQ=HQ,
+        HK=HK,
+        D=d,
+        scaling=scaling,
+        is_causal=True,
+        window_size=None,
+        has_sinks=True,
+        has_q_offsets=True,
+        dtype=dt,
     )
     my_o, my_lse = fwd_kernel(q, k, v, sink, q_offsets)
     torch.cuda.synchronize()
 
-    ref_mask = torch.full((b_size, 1, lq, lk), float("-inf"), device='cuda', dtype=dt)
+    ref_mask = torch.full((b_size, 1, lq, lk), float('-inf'), device='cuda', dtype=dt)
     col_idx = torch.arange(lk, device='cuda')
     for bi in range(b_size):
         row_idx = torch.arange(lq, device='cuda') + q_offsets[bi]
@@ -299,4 +325,4 @@ def test_fwd_sft_cp_shape_q_offsets_smoke():
     assert my_lse.shape == (b_size, HQ, lq)
     assert torch.isfinite(my_o).all()
     assert torch.isfinite(my_lse).all()
-    _check("[sft_cp_shape_q_offsets_smoke] O", my_o, ref_o, atol_avg=0.01, atol_max=0.05)
+    _check('[sft_cp_shape_q_offsets_smoke] O', my_o, ref_o, atol_avg=0.01, atol_max=0.05)

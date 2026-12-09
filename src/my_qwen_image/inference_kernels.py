@@ -51,7 +51,7 @@ def _layer_norm_modulate(
     tl.store(OUT + offset, result, valid)
 
 
-@triton_op("my_qwen_image::norm_modulate", mutates_args={})
+@triton_op('my_qwen_image::norm_modulate', mutates_args={})
 def norm_modulate(
     x: torch.Tensor,
     mod: torch.Tensor,
@@ -62,13 +62,25 @@ def norm_modulate(
     out = torch.empty_like(x)
     mod_stride = mod.stride(0) if mod.shape[0] > 1 else 0
     wrap_triton(_layer_norm_modulate)[(batch * seq,)](
-        x, x, mod, mod, out, out, seq, width, mod_stride, 0, eps,
-        triton.next_power_of_2(width), False, enable_fp_fusion=False,
+        x,
+        x,
+        mod,
+        mod,
+        out,
+        out,
+        seq,
+        width,
+        mod_stride,
+        0,
+        eps,
+        triton.next_power_of_2(width),
+        False,
+        enable_fp_fusion=False,
     )
     return out
 
 
-@triton_op("my_qwen_image::residual_norm_modulate", mutates_args={})
+@triton_op('my_qwen_image::residual_norm_modulate', mutates_args={})
 def residual_norm_modulate(
     x: torch.Tensor,
     update: torch.Tensor,
@@ -82,8 +94,19 @@ def residual_norm_modulate(
     mod_stride = mod.stride(0) if mod.shape[0] > 1 else 0
     prev_mod_stride = prev_mod.stride(0) if prev_mod.shape[0] > 1 else 0
     wrap_triton(_layer_norm_modulate)[(batch * seq,)](
-        x, update, mod, prev_mod, residual, out, seq, width, mod_stride,
-        prev_mod_stride, eps, triton.next_power_of_2(width), True,
+        x,
+        update,
+        mod,
+        prev_mod,
+        residual,
+        out,
+        seq,
+        width,
+        mod_stride,
+        prev_mod_stride,
+        eps,
+        triton.next_power_of_2(width),
+        True,
         enable_fp_fusion=False,
     )
     return residual, out
@@ -111,13 +134,21 @@ def _gated_residual(
     tl.store(OUT + offset, x + _round_bf16(update * gate), valid)
 
 
-@triton_op("my_qwen_image::gated_residual", mutates_args={})
+@triton_op('my_qwen_image::gated_residual', mutates_args={})
 def gated_residual(x: torch.Tensor, update: torch.Tensor, mod: torch.Tensor) -> torch.Tensor:
     _, seq, width = x.shape
     out = torch.empty_like(x)
     mod_stride = mod.stride(0) if mod.shape[0] > 1 else 0
     wrap_triton(_gated_residual)[(triton.cdiv(x.numel(), 1024),)](
-        x, update, mod, out, x.numel(), seq, width, mod_stride, 1024,
+        x,
+        update,
+        mod,
+        out,
+        x.numel(),
+        seq,
+        width,
+        mod_stride,
+        1024,
         enable_fp_fusion=False,
     )
     return out
@@ -168,7 +199,7 @@ def _qk_norm_rope(
     tl.store(pointer + offset, rotated, valid)
 
 
-@triton_op("my_qwen_image::qk_norm_rope_", mutates_args={"q", "k"})
+@triton_op('my_qwen_image::qk_norm_rope_', mutates_args={'q', 'k'})
 def qk_norm_rope_(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -183,8 +214,22 @@ def qk_norm_rope_(
     width = q_weight.numel()
     heads = q.shape[-1] // width
     wrap_triton(_qk_norm_rope)[(triton.cdiv(seq * heads, 4), 2)](
-        q, k, q_weight, k_weight, freqs, seq, batch_size, heads, width, q.stride(0),
-        k.stride(0), freqs.stride(0), q_eps, k_eps, 4, triton.next_power_of_2(width),
+        q,
+        k,
+        q_weight,
+        k_weight,
+        freqs,
+        seq,
+        batch_size,
+        heads,
+        width,
+        q.stride(0),
+        k.stride(0),
+        freqs.stride(0),
+        q_eps,
+        k_eps,
+        4,
+        triton.next_power_of_2(width),
         enable_fp_fusion=False,
     )
 
@@ -210,13 +255,15 @@ def project_joint_qkv(
         for out, weight, bias in zip(buffers, text_weights, text_biases):
             torch.addmm(bias, text, weight.t(), out=out[:text_len])
     else:
-        packed_qkv = torch.nn.functional.linear(text, torch.cat(text_weights), torch.cat(text_biases))
+        packed_qkv = torch.nn.functional.linear(
+            text, torch.cat(text_weights), torch.cat(text_biases)
+        )
         for out, projection in zip(buffers, packed_qkv.chunk(3, dim=-1)):
             out[:text_len].copy_(projection)
     return query, key, value
 
 
-@torch.library.custom_op("my_qwen_image::joint_qkv", mutates_args=())
+@torch.library.custom_op('my_qwen_image::joint_qkv', mutates_args=())
 def joint_qkv(
     image: torch.Tensor,
     text: torch.Tensor,
@@ -232,17 +279,35 @@ def joint_qkv(
     batch_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     query, key, value = project_joint_qkv(
-        image, text, image_weights, image_biases, text_weights, text_biases, pack_text,
+        image,
+        text,
+        image_weights,
+        image_biases,
+        text_weights,
+        text_biases,
+        pack_text,
     )
     text_len = text.shape[0]
     # Keep projection and in-place QK updates inside one functional op for the compiler.
     qk_norm_rope_(
-        query[:text_len], key[:text_len], norm_weights[2], norm_weights[3],
-        torch.view_as_real(text_freqs.resolve_conj()), norm_eps[2], norm_eps[3], batch_size,
+        query[:text_len],
+        key[:text_len],
+        norm_weights[2],
+        norm_weights[3],
+        torch.view_as_real(text_freqs.resolve_conj()),
+        norm_eps[2],
+        norm_eps[3],
+        batch_size,
     )
     qk_norm_rope_(
-        query[text_len:], key[text_len:], norm_weights[0], norm_weights[1],
-        torch.view_as_real(image_freqs.resolve_conj()), norm_eps[0], norm_eps[1], batch_size,
+        query[text_len:],
+        key[text_len:],
+        norm_weights[0],
+        norm_weights[1],
+        torch.view_as_real(image_freqs.resolve_conj()),
+        norm_eps[0],
+        norm_eps[1],
+        batch_size,
     )
     return query, key, value
 
@@ -258,7 +323,7 @@ def _(
     return image.new_empty(shape), image.new_empty(shape), image.new_empty(shape)
 
 
-@torch.library.custom_op("my_qwen_image::linear_gelu", mutates_args=())
+@torch.library.custom_op('my_qwen_image::linear_gelu', mutates_args=())
 def linear_gelu(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
     # SGLang v0.5.23 also uses the cuBLASLt tanh GELU epilogue.
     out = torch._addmm_activation(bias, x.flatten(0, -2), weight.t(), use_gelu=True)

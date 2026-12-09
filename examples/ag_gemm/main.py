@@ -65,36 +65,36 @@ def benchmark(run: Callable, label: str, warmup: int, iterations: int) -> float:
             run()
         end.record()
         end.synchronize()
-    elapsed = torch.tensor(start.elapsed_time(end) / iterations, device="cuda")
+    elapsed = torch.tensor(start.elapsed_time(end) / iterations, device='cuda')
     dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
     return elapsed.item()
 
 
 def main() -> None:
     """检查输出并比较 full Gather、分块串行和分块重叠。"""
-    parser = argparse.ArgumentParser(description="NCCL AllGather + GEMM overlap")
-    parser.add_argument("--local-rows", type=int, default=4096)
-    parser.add_argument("--k", type=int, default=4096)
-    parser.add_argument("--n", type=int, default=4096, help="output columns per rank")
-    parser.add_argument("--chunks", type=int, default=4)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--iters", type=int, default=20)
-    parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--check-only", action="store_true")
+    parser = argparse.ArgumentParser(description='NCCL AllGather + GEMM overlap')
+    parser.add_argument('--local-rows', type=int, default=4096)
+    parser.add_argument('--k', type=int, default=4096)
+    parser.add_argument('--n', type=int, default=4096, help='output columns per rank')
+    parser.add_argument('--chunks', type=int, default=4)
+    parser.add_argument('--warmup', type=int, default=5)
+    parser.add_argument('--iters', type=int, default=20)
+    parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
     assert args.chunks >= 2 and args.local_rows > 0 and args.local_rows % args.chunks == 0
     assert min(args.k, args.n, args.warmup, args.iters, args.repeats) > 0
 
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    assert 2 <= world_size == int(os.environ["LOCAL_WORLD_SIZE"]) <= torch.cuda.device_count()
-    device = torch.device("cuda", local_rank)
+    local_rank = int(os.environ['LOCAL_RANK'])
+    world_size = int(os.environ['WORLD_SIZE'])
+    assert 2 <= world_size == int(os.environ['LOCAL_WORLD_SIZE']) <= torch.cuda.device_count()
+    device = torch.device('cuda', local_rank)
     torch.cuda.set_device(device)
-    dist.init_process_group("nccl", device_id=device)
+    dist.init_process_group('nccl', device_id=device)
     rank = dist.get_rank()
 
     torch.manual_seed(123 + rank)
-    options = {"device": device, "dtype": torch.float16}
+    options = {'device': device, 'dtype': torch.float16}
     a = torch.randn((args.local_rows, args.k), **options) / args.k**0.5
     b = torch.randn((args.k, args.n), **options)
     example = AllGatherGemm(a, b, args.chunks)
@@ -104,22 +104,22 @@ def main() -> None:
     if rank == 0:
         sm_count = torch.cuda.get_device_properties(device).multi_processor_count
         print(
-            f"{torch.cuda.get_device_name()} ({sm_count} SMs), "
-            f"PyTorch {torch.__version__}, NCCL {torch.cuda.nccl.version()}"
+            f'{torch.cuda.get_device_name()} ({sm_count} SMs), '
+            f'PyTorch {torch.__version__}, NCCL {torch.cuda.nccl.version()}'
         )
         print(
-            f"ranks={world_size}, local_rows={args.local_rows}, K={args.k}, N/rank={args.n}, "
-            f"chunks={args.chunks}, NCCL_MIN_CTAS={os.getenv('NCCL_MIN_CTAS', 'default')}, "
-            f"NCCL_MAX_CTAS={os.getenv('NCCL_MAX_CTAS', 'default')}, "
-            f"NCCL_CGA_CLUSTER_SIZE={os.getenv('NCCL_CGA_CLUSTER_SIZE', 'default')}"
+            f'ranks={world_size}, local_rows={args.local_rows}, K={args.k}, N/rank={args.n}, '
+            f'chunks={args.chunks}, NCCL_MIN_CTAS={os.getenv("NCCL_MIN_CTAS", "default")}, '
+            f'NCCL_MAX_CTAS={os.getenv("NCCL_MAX_CTAS", "default")}, '
+            f'NCCL_CGA_CLUSTER_SIZE={os.getenv("NCCL_CGA_CLUSTER_SIZE", "default")}'
         )
-        print("PASS: chunked serial and overlap match full gather")
+        print('PASS: chunked serial and overlap match full gather')
 
     if not args.check_only:
         runs = {
-            "full_gather": example.full_gather,
-            "serial": lambda: example.chunked(False),
-            "overlap": lambda: example.chunked(True),
+            'full_gather': example.full_gather,
+            'serial': lambda: example.chunked(False),
+            'overlap': lambda: example.chunked(True),
         }
         samples = {label: [] for label in runs}
         for _ in range(args.repeats):
@@ -128,11 +128,11 @@ def main() -> None:
         if rank == 0:
             medians = {label: statistics.median(times) for label, times in samples.items()}
             for label, elapsed in medians.items():
-                print(f"{label:>11} {elapsed:.3f} ms")
-            print(f"serial / overlap: {medians['serial'] / medians['overlap']:.2f}x")
-            print(f"full_gather / overlap: {medians['full_gather'] / medians['overlap']:.2f}x")
+                print(f'{label:>11} {elapsed:.3f} ms')
+            print(f'serial / overlap: {medians["serial"] / medians["overlap"]:.2f}x')
+            print(f'full_gather / overlap: {medians["full_gather"] / medians["overlap"]:.2f}x')
     dist.destroy_process_group()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

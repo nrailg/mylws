@@ -16,8 +16,8 @@ def enable_dit_layerwise_offload(
     """为未启用 Accelerate offload 的两套 DiT 安装 SGLang layerwise manager。"""
     models = (pipe.transformer, pipe.transformer_2)
     for model in models:
-        if hasattr(model, "_mylws_layerwise_offload") or hasattr(model, "_hf_hook"):
-            raise ValueError("DiT layerwise offload requires models without offload hooks")
+        if hasattr(model, '_mylws_layerwise_offload') or hasattr(model, '_hf_hook'):
+            raise ValueError('DiT layerwise offload requires models without offload hooks')
 
     from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
         LayerwiseOffloadManager,
@@ -27,7 +27,7 @@ def enable_dit_layerwise_offload(
         for model in models:
             manager = LayerwiseOffloadManager(
                 model=model,
-                layers_attr_str="blocks",
+                layers_attr_str='blocks',
                 num_layers=len(model.blocks),
                 enabled=True,
                 pin_cpu_memory=pin_weights,
@@ -77,7 +77,7 @@ def _use_component(
         torch.cuda.current_stream(device).synchronize()
         for name, weight in module.named_parameters():
             weight.data = host_weights[name]
-        module.to("cpu")
+        module.to('cpu')
 
 
 @torch.no_grad()
@@ -176,18 +176,18 @@ def generate_video(
 
             latent_model_input = latents.to(dtype)
             timestep = t.expand(latents.shape[0])
-            with model.cache_context("cond"):
+            with model.cache_context('cond'):
                 if text_kv is not None:
-                    text_kv.select("cond")
+                    text_kv.select('cond')
                 noise_cond = model(
                     hidden_states=latent_model_input,
                     timestep=timestep,
                     encoder_hidden_states=prompt_embeds,
                     return_dict=False,
                 )[0]
-            with model.cache_context("uncond"):
+            with model.cache_context('uncond'):
                 if text_kv is not None:
-                    text_kv.select("uncond")
+                    text_kv.select('uncond')
                 noise_uncond = model(
                     hidden_states=latent_model_input,
                     timestep=timestep,
@@ -208,6 +208,6 @@ def generate_video(
         finally:
             # VAE 在 decode 中途抛出异常时仍可能持有 GPU feature cache。
             pipe.vae.clear_cache()
-    frames = pipe.video_processor.postprocess_video(video, output_type="np")[0]
+    frames = pipe.video_processor.postprocess_video(video, output_type='np')[0]
     pipe.maybe_free_model_hooks()
     return frames

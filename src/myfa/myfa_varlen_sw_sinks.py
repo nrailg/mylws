@@ -31,7 +31,7 @@ def myfa_varlen_sw_sinks_fwd(
 ):
     assert D == tl.math.next_power_of_2(D)
     if window_size is not None:
-        assert is_causal, "non-causal + sliding window is not supported"
+        assert is_causal, 'non-causal + sliding window is not supported'
         assert window_size % BLOCK_K == 0
     groups = HQ // HK
     B = T.dynamic('B', torch.int32)
@@ -44,9 +44,9 @@ def myfa_varlen_sw_sinks_fwd(
         Q: T.Tensor((LQ, HQ, D), dtype),
         K: T.Tensor((LK, HK, D), dtype),
         V: T.Tensor((LK, HK, D), dtype),
-        SINKS: T.Tensor((HQ, ), dtype),
-        cu_seqlens_q: T.Tensor((B + 1, ), torch.int32),
-        cu_seqlens_k: T.Tensor((B + 1, ), torch.int32),
+        SINKS: T.Tensor((HQ,), dtype),
+        cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
+        cu_seqlens_k: T.Tensor((B + 1,), torch.int32),
         max_seqlen: T.int32,
         LSE: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
         O: T.Tensor((LQ, HQ, D), dtype),
@@ -55,14 +55,14 @@ def myfa_varlen_sw_sinks_fwd(
             q = T.alloc_shared((BLOCK_Q, D), dtype)
             k = T.alloc_shared((BLOCK_K, D), dtype)
             v = T.alloc_shared((BLOCK_K, D), dtype)
-            se = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
+            se = T.alloc_fragment((BLOCK_Q,), acc_dtype)
 
             acc_s = T.alloc_fragment((BLOCK_Q, BLOCK_K), acc_dtype)
             acc_s_cast = T.alloc_fragment((BLOCK_Q, BLOCK_K), dtype)
-            m = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
-            m_prev = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
-            alpha = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
-            tmp_sum = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
+            m = T.alloc_fragment((BLOCK_Q,), acc_dtype)
+            m_prev = T.alloc_fragment((BLOCK_Q,), acc_dtype)
+            alpha = T.alloc_fragment((BLOCK_Q,), acc_dtype)
+            tmp_sum = T.alloc_fragment((BLOCK_Q,), acc_dtype)
             acc_o = T.alloc_fragment((BLOCK_Q, D), acc_dtype)
 
             T.fill(m, float('-inf'))
@@ -70,7 +70,7 @@ def myfa_varlen_sw_sinks_fwd(
             T.fill(acc_o, 0)
 
             if has_sinks:
-                sinks = T.alloc_fragment((BLOCK_Q, ), dtype)
+                sinks = T.alloc_fragment((BLOCK_Q,), dtype)
                 for i in T.Parallel(BLOCK_Q):
                     sinks[i] = SINKS[h_i]
             kv_h_i = h_i // groups
@@ -110,17 +110,19 @@ def myfa_varlen_sw_sinks_fwd(
                     if window_size is not None:
                         for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
                             acc_s[i, j] = T.if_then_else(
-                                (k_beg + j < lk) and (q_beg + i < lq) and
-                                (q_beg + i + q_offset >= k_beg + j) and
-                                (k_beg + j >= q_beg + i + q_offset - window_size + 1),
+                                (k_beg + j < lk)
+                                and (q_beg + i < lq)
+                                and (q_beg + i + q_offset >= k_beg + j)
+                                and (k_beg + j >= q_beg + i + q_offset - window_size + 1),
                                 0.0,
                                 -T.infinity(acc_s.dtype),
                             )
                     else:
                         for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
                             acc_s[i, j] = T.if_then_else(
-                                (k_beg + j < lk) and (q_beg + i < lq) and
-                                (q_beg + i + q_offset >= k_beg + j),
+                                (k_beg + j < lk)
+                                and (q_beg + i < lq)
+                                and (q_beg + i + q_offset >= k_beg + j),
                                 0.0,
                                 -T.infinity(acc_s.dtype),
                             )
@@ -190,9 +192,11 @@ def myfa_varlen_sw_sinks_fwd(
     return kernel
 
 
-@tl.jit(pass_configs={
-    tl.PassConfigKey.TL_ENABLE_FAST_MATH: True,
-}, )
+@tl.jit(
+    pass_configs={
+        tl.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+    },
+)
 def myfa_varlen_sw_sinks_bwd_pre(
     HQ,
     D,
@@ -210,7 +214,7 @@ def myfa_varlen_sw_sinks_bwd_pre(
     def kernel(
         O: T.Tensor((LQ, HQ, D), dtype),
         dO: T.Tensor((LQ, HQ, D), dtype),
-        cu_seqlens_q: T.Tensor((B + 1, ), torch.int32),
+        cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
         max_seqlen: T.int32,
         DELTA: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
     ):
@@ -218,7 +222,7 @@ def myfa_varlen_sw_sinks_bwd_pre(
             o = T.alloc_fragment((BLOCK_Q, D), dtype)
             do = T.alloc_fragment((BLOCK_Q, D), dtype)
             acc = T.alloc_fragment((BLOCK_Q, D), acc_dtype)
-            delta = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
+            delta = T.alloc_fragment((BLOCK_Q,), acc_dtype)
 
             # delta = sum_d(o * dO)
             q_beg = cu_seqlens_q[b_i] + q_idx * BLOCK_Q
@@ -254,24 +258,24 @@ def myfa_varlen_sw_sinks_bwd_dsink(
 
     @T.prim_func
     def kernel(
-        SINKS: T.Tensor((HQ, ), dtype),
+        SINKS: T.Tensor((HQ,), dtype),
         DELTA: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
         LSE: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
-        cu_seqlens_q: T.Tensor((B + 1, ), torch.int32),
+        cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
         max_seqlen: T.int32,
         dSINKS: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
     ):
         with T.Kernel(B, HQ, T.ceildiv(max_seqlen, BLOCK_Q), threads=threads) as (b_i, h_i, q_idx):
-            lse = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
-            delta = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
-            sinks = T.alloc_fragment((BLOCK_Q, ), dtype)
-            dsink = T.alloc_fragment((BLOCK_Q, ), acc_dtype)
+            lse = T.alloc_fragment((BLOCK_Q,), acc_dtype)
+            delta = T.alloc_fragment((BLOCK_Q,), acc_dtype)
+            sinks = T.alloc_fragment((BLOCK_Q,), dtype)
+            dsink = T.alloc_fragment((BLOCK_Q,), acc_dtype)
 
             lq = cu_seqlens_q[b_i + 1] - cu_seqlens_q[b_i]
 
             q_beg = q_idx * BLOCK_Q
-            T.copy(LSE[b_i, h_i, q_beg:q_beg + BLOCK_Q], lse)
-            T.copy(DELTA[b_i, h_i, q_beg:q_beg + BLOCK_Q], delta)
+            T.copy(LSE[b_i, h_i, q_beg : q_beg + BLOCK_Q], lse)
+            T.copy(DELTA[b_i, h_i, q_beg : q_beg + BLOCK_Q], delta)
             for i in T.Parallel(BLOCK_Q):
                 sinks[i] = SINKS[h_i]
             for i in T.Parallel(BLOCK_Q):
@@ -280,14 +284,16 @@ def myfa_varlen_sw_sinks_bwd_dsink(
                     -T.exp(sinks[i] - lse[i]) * delta[i],
                     0,
                 )
-            T.copy(dsink, dSINKS[b_i, h_i, q_beg:q_beg + BLOCK_Q])
+            T.copy(dsink, dSINKS[b_i, h_i, q_beg : q_beg + BLOCK_Q])
 
     return kernel
 
 
-@tl.jit(pass_configs={
-    tl.PassConfigKey.TL_ENABLE_FAST_MATH: True,
-})
+@tl.jit(
+    pass_configs={
+        tl.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+    }
+)
 def myfa_varlen_sw_sinks_bwd(
     HQ,
     HK,
@@ -304,7 +310,7 @@ def myfa_varlen_sw_sinks_bwd(
 ):
     assert D == tl.math.next_power_of_2(D)
     if window_size is not None:
-        assert is_causal, "non-causal + sliding window is not supported"
+        assert is_causal, 'non-causal + sliding window is not supported'
         assert window_size % BLOCK_K == 0
     groups = HQ // HK
     B = T.dynamic('B', torch.int32)
@@ -317,8 +323,8 @@ def myfa_varlen_sw_sinks_bwd(
         Q: T.Tensor((LQ, HQ, D), dtype),
         K: T.Tensor((LK, HK, D), dtype),
         V: T.Tensor((LK, HK, D), dtype),
-        cu_seqlens_q: T.Tensor((B + 1, ), torch.int32),
-        cu_seqlens_k: T.Tensor((B + 1, ), torch.int32),
+        cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
+        cu_seqlens_k: T.Tensor((B + 1,), torch.int32),
         max_seqlen: T.int32,
         LSE: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
         dO: T.Tensor((LQ, HQ, D), dtype),
@@ -331,9 +337,9 @@ def myfa_varlen_sw_sinks_bwd(
             q = T.alloc_shared((BLOCK_Q, D), dtype)
             k = T.alloc_shared((BLOCK_K, D), dtype)
             v = T.alloc_shared((BLOCK_K, D), dtype)
-            lse = T.alloc_shared((BLOCK_Q, ), acc_dtype)
+            lse = T.alloc_shared((BLOCK_Q,), acc_dtype)
             do = T.alloc_shared((BLOCK_Q, D), dtype)
-            delta = T.alloc_shared((BLOCK_Q, ), acc_dtype)
+            delta = T.alloc_shared((BLOCK_Q,), acc_dtype)
 
             pT = T.alloc_fragment((BLOCK_K, BLOCK_Q), acc_dtype)
             pT_cast = T.alloc_shared((BLOCK_K, BLOCK_Q), dtype)
@@ -385,7 +391,7 @@ def myfa_varlen_sw_sinks_bwd(
                     pT[i, j] = pT[i, j] * scaling
 
                 # P = softmax(S)
-                T.copy(LSE[b_i, h_i, q_beg:q_beg + BLOCK_Q], lse)
+                T.copy(LSE[b_i, h_i, q_beg : q_beg + BLOCK_Q], lse)
 
                 for i, j in T.Parallel(BLOCK_K, BLOCK_Q):
                     pT[i, j] = T.exp(pT[i, j] - lse[j])
@@ -395,26 +401,28 @@ def myfa_varlen_sw_sinks_bwd(
                     if window_size is not None:
                         for i, j in T.Parallel(BLOCK_K, BLOCK_Q):
                             pT[i, j] = T.if_then_else(
-                                (k_beg + i < lk) and (q_beg + j < lq) and
-                                (q_beg + j + q_offset >= k_beg + i) and
-                                (k_beg + i >= q_beg + j + q_offset - window_size + 1),
+                                (k_beg + i < lk)
+                                and (q_beg + j < lq)
+                                and (q_beg + j + q_offset >= k_beg + i)
+                                and (k_beg + i >= q_beg + j + q_offset - window_size + 1),
                                 pT[i, j],
-                                0.,
+                                0.0,
                             )
                     else:
                         for i, j in T.Parallel(BLOCK_K, BLOCK_Q):
                             pT[i, j] = T.if_then_else(
-                                (k_beg + i < lk) and (q_beg + j < lq) and
-                                (q_beg + j + q_offset >= k_beg + i),
+                                (k_beg + i < lk)
+                                and (q_beg + j < lq)
+                                and (q_beg + j + q_offset >= k_beg + i),
                                 pT[i, j],
-                                0.,
+                                0.0,
                             )
                 else:
                     for i, j in T.Parallel(BLOCK_K, BLOCK_Q):
                         pT[i, j] = T.if_then_else(
                             (k_beg + i < lk) and (q_beg + j < lq),
                             pT[i, j],
-                            0.,
+                            0.0,
                         )
 
                 # dP = dO @ V^T
@@ -430,7 +438,7 @@ def myfa_varlen_sw_sinks_bwd(
                 # dS = P * (dP - delta), shape [LQ, LK]
                 # dS^T = P^T * (dP^T - delta)
                 # delta = sum_d(dO * O)
-                T.copy(DELTA[b_i, h_i, q_beg:q_beg + BLOCK_Q], delta)
+                T.copy(DELTA[b_i, h_i, q_beg : q_beg + BLOCK_Q], delta)
                 for i, j in T.Parallel(BLOCK_K, BLOCK_Q):
                     dsT_cast[i, j] = pT[i, j] * (dpT[i, j] - delta[j])
                     dsT_cast[i, j] *= scaling
@@ -458,7 +466,7 @@ def _get_fwd_block_config(d):
     elif d <= 512:
         return 64, 64, 1, 128
     else:
-        raise NotImplementedError(f"Unsupported dimension: {d}")
+        raise NotImplementedError(f'Unsupported dimension: {d}')
 
 
 def _get_bwd_block_config(d):
@@ -469,7 +477,7 @@ def _get_bwd_block_config(d):
     elif d <= 512:
         return 64, 32, 1, 128
     else:
-        raise NotImplementedError(f"Unsupported dimension: {d}")
+        raise NotImplementedError(f'Unsupported dimension: {d}')
 
 
 def _round_up(x, m):
@@ -509,7 +517,7 @@ def myfa_varlen_sw_sinks_forward(
     window_size=None,
     scaling=None,
 ):
-    assert is_causal or window_size is None, "non-causal + sliding window is not supported"
+    assert is_causal or window_size is None, 'non-causal + sliding window is not supported'
     _, HQ, d = q.shape
     HK = k.shape[1]
     if scaling is None:
@@ -595,11 +603,9 @@ def myfa_varlen_sw_sinks_backward(
     # bwd kernel is tiled over K. Packed CP / prefix-K has LK >> LQ; SWA
     # then attends only the tail of K, so a Q-sized K grid zeros dQ.
     # max_seqlen_k must be a host int (caller: max(k_lens)); do not .item().
-    assert max_seqlen_k is not None, (
-        "max_seqlen_k is required; pass a host int from max(k_lens)"
-    )
+    assert max_seqlen_k is not None, 'max_seqlen_k is required; pass a host int from max(k_lens)'
     assert not torch.is_tensor(max_seqlen_k), (
-        "max_seqlen_k must be a host int, not a Tensor (no .item() fallback)"
+        'max_seqlen_k must be a host int, not a Tensor (no .item() fallback)'
     )
     max_seqlen_k = int(max_seqlen_k)
     dK = torch.zeros_like(k, dtype=torch.float32)
@@ -650,9 +656,7 @@ class MyfaVarlenSwSinks(torch.autograd.Function):
         if scaling is None:
             scaling = 1.0 / math.sqrt(d)
         has_sinks = sinks is not None
-        sinks_for_backward = (
-            sinks if has_sinks else torch.empty(HQ, dtype=q.dtype, device=q.device)
-        )
+        sinks_for_backward = sinks if has_sinks else torch.empty(HQ, dtype=q.dtype, device=q.device)
         o, lse = myfa_varlen_sw_sinks_forward(
             q,
             k,
@@ -714,11 +718,9 @@ def myfa_varlen_sw_sinks(
     scaling=None,
 ):
     """Autograd-aware entry used by tests / callers."""
-    assert max_seqlen_k is not None, (
-        "max_seqlen_k is required; pass a host int from max(k_lens)"
-    )
+    assert max_seqlen_k is not None, 'max_seqlen_k is required; pass a host int from max(k_lens)'
     assert not torch.is_tensor(max_seqlen_k), (
-        "max_seqlen_k must be a host int, not a Tensor (no .item() fallback)"
+        'max_seqlen_k must be a host int, not a Tensor (no .item() fallback)'
     )
     return MyfaVarlenSwSinks.apply(
         q,

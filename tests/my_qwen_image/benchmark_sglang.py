@@ -14,9 +14,9 @@ from compare_diffusers import report_error
 from my_qwen_image.transformer_qwenimage import QwenImageTransformer2DModel
 
 
-DEVICE = torch.device("cuda:0")
+DEVICE = torch.device('cuda:0')
 DTYPE = torch.bfloat16
-SGLANG_REVISION = "297e54fd105e974cdf401e5b4d20253a22c16f90"
+SGLANG_REVISION = '297e54fd105e974cdf401e5b4d20253a22c16f90'
 PARITY_TIMESTEPS = (1.0, 0.5, 0.01)
 PARITY_RELATIVE_L2 = 0.02
 POINTWISE_TOLERANCE = 0.02
@@ -49,7 +49,7 @@ def load_sglang(checkpoint: Path, revision_path: Path, rendezvous: str) -> torch
     # 锁定参与对比的 SGLang revision 和源码位置。
     assert revision_path.read_text().strip() == SGLANG_REVISION
     assert Path(sglang.__file__).resolve().is_relative_to(revision_path.resolve().parent)
-    print(f"sglang_revision={SGLANG_REVISION} source={sglang.__file__}", flush=True)
+    print(f'sglang_revision={SGLANG_REVISION} source={sglang.__file__}', flush=True)
 
     # 初始化单卡运行环境。
     set_global_server_args(
@@ -58,18 +58,18 @@ def load_sglang(checkpoint: Path, revision_path: Path, rendezvous: str) -> torch
         )
     )
     maybe_init_distributed_environment_and_model_parallel(
-        tp_size=1, sp_size=1, distributed_init_method=f"file://{rendezvous}/rank0"
+        tp_size=1, sp_size=1, distributed_init_method=f'file://{rendezvous}/rank0'
     )
     global_force_attn_backend(AttentionBackendEnum.TORCH_SDPA)
 
     # 从同一 checkpoint 加载模型。
-    hf_config = json.loads((checkpoint / "config.json").read_text())
+    hf_config = json.loads((checkpoint / 'config.json').read_text())
     dit_config = QwenImageDitConfig()
     dit_config.update_model_arch(hf_config)
     model = maybe_load_fsdp_model(
         SGLangTransformer,
-        {"config": dit_config, "hf_config": hf_config},
-        [str(path) for path in sorted(checkpoint.glob("*.safetensors"))],
+        {'config': dit_config, 'hf_config': hf_config},
+        [str(path) for path in sorted(checkpoint.glob('*.safetensors'))],
         DEVICE,
         hsdp_replicate_dim=1,
         hsdp_shard_dim=1,
@@ -78,7 +78,7 @@ def load_sglang(checkpoint: Path, revision_path: Path, rendezvous: str) -> torch
     ).eval()
 
     # 启用无损融合并确认关键融合已挂载。
-    toggle_quality_fusions([model], "lossless")
+    toggle_quality_fusions([model], 'lossless')
     qkv_sites = list(QWEN_IMAGE_ADDED_QKV.iter_sites(model))
     gelu_sites = list(FUSED_LINEAR_GELU.iter_sites(model))
     qkv_enabled = sum(map(QWEN_IMAGE_ADDED_QKV.is_enabled, qkv_sites))
@@ -89,9 +89,9 @@ def load_sglang(checkpoint: Path, revision_path: Path, rendezvous: str) -> torch
         for site in gelu_sites
     )
     print(
-        f"sglang_quality=lossless added_qkv={qkv_enabled}/{len(qkv_sites)} "
-        f"linear_gelu_mounted={gelu_enabled}/{len(gelu_sites)} "
-        f"linear_gelu_eligible={gelu_eligible}",
+        f'sglang_quality=lossless added_qkv={qkv_enabled}/{len(qkv_sites)} '
+        f'linear_gelu_mounted={gelu_enabled}/{len(gelu_sites)} '
+        f'linear_gelu_eligible={gelu_eligible}',
         flush=True,
     )
     assert qkv_enabled == len(model.transformer_blocks)
@@ -107,7 +107,7 @@ def make_forward(
     mask: torch.Tensor | None = None,
 ) -> Callable[..., torch.Tensor]:
     # 适配不同实现的 forward 参数。
-    if name == "sglang":
+    if name == 'sglang':
         from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
             QwenImagePipelineConfig,
         )
@@ -138,8 +138,8 @@ def make_forward(
         return forward
 
     rope_kwargs = {}
-    if name == "local":
-        rope_kwargs["image_rotary_emb"] = model.pos_embed(
+    if name == 'local':
+        rope_kwargs['image_rotary_emb'] = model.pos_embed(
             img_shapes, max_txt_seq_len=text_tokens, device=DEVICE
         )
 
@@ -161,11 +161,11 @@ def make_forward(
 def make_workload(
     name: str, model: torch.nn.Module, img_shapes: ImageShapes, text_tokens: int, workload: str
 ) -> Forward:
-    if workload == "single":
+    if workload == 'single':
         return make_forward(name, model, img_shapes, text_tokens)
 
     # 本地实现使用融合 CFG，SGLang 分别执行正负条件。
-    if name == "local":
+    if name == 'local':
         rope = model.pos_embed(img_shapes, max_txt_seq_len=text_tokens, device=DEVICE)
 
         def pair(
@@ -197,7 +197,7 @@ def make_workload(
 def encode_timestep(name: str, timestep: torch.Tensor) -> torch.Tensor:
     # SGLang 使用放大到 [0, 1000] 的 float32 timestep。
     timestep = timestep.to(DTYPE)
-    if name == "sglang":
+    if name == 'sglang':
         return timestep.float() * 1000
 
     return timestep
@@ -213,7 +213,7 @@ def check_outputs(
             observed, expected, rtol=POINTWISE_TOLERANCE, atol=POINTWISE_TOLERANCE
         )
     except AssertionError as error:
-        failures.append(f"{name}\n{error}")
+        failures.append(f'{name}\n{error}')
 
 
 @torch.no_grad()
@@ -248,20 +248,18 @@ def check_reference(
     # 同时记录整体误差和逐点偏差。
     errors = []
     for index, (output, reference) in enumerate(zip(outputs, references, strict=True)):
-        label = f"{name} timestep={PARITY_TIMESTEPS[index]} masked={index == 2}"
+        label = f'{name} timestep={PARITY_TIMESTEPS[index]} masked={index == 2}'
         relative_l2 = report_error(label, output, reference)
         errors.append(relative_l2)
-        close = torch.isclose(
-            output, reference, rtol=POINTWISE_TOLERANCE, atol=POINTWISE_TOLERANCE
-        )
+        close = torch.isclose(output, reference, rtol=POINTWISE_TOLERANCE, atol=POINTWISE_TOLERANCE)
         misses = output.numel() - close.sum().item()
         print(
-            f"{label} pointwise_rtol={POINTWISE_TOLERANCE} atol={POINTWISE_TOLERANCE} "
-            f"mismatched={misses}/{output.numel()}",
+            f'{label} pointwise_rtol={POINTWISE_TOLERANCE} atol={POINTWISE_TOLERANCE} '
+            f'mismatched={misses}/{output.numel()}',
             flush=True,
         )
         if not torch.isfinite(output).all() or not relative_l2 <= PARITY_RELATIVE_L2:
-            failures.append(f"{label} relative_l2={relative_l2:.8g}, limit={PARITY_RELATIVE_L2}")
+            failures.append(f'{label} relative_l2={relative_l2:.8g}, limit={PARITY_RELATIVE_L2}')
 
     return errors
 
@@ -304,7 +302,7 @@ def capture_forward(
         observed = as_tuple(replay(*probe))
         expected = as_tuple(forward(*probe))
         for i, (actual, reference) in enumerate(zip(observed, expected, strict=True)):
-            check_outputs(f"{name} graph replay output={i}", actual, reference, failures)
+            check_outputs(f'{name} graph replay output={i}', actual, reference, failures)
 
     return replay
 
@@ -321,18 +319,18 @@ def benchmark(
     failures: list[str],
 ) -> float:
     # Graph 捕获和预热不计入稳定态耗时。
-    label = f"{name} mode={mode} workload={workload}"
+    label = f'{name} mode={mode} workload={workload}'
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-        if mode == "graph":
+        if mode == 'graph':
             forward = capture_forward(forward, inputs, next_inputs, label, failures)
 
-        for timestep in timesteps[:args.warmup]:
+        for timestep in timesteps[: args.warmup]:
             forward(*inputs[:-1], timestep)
         torch.cuda.synchronize()
 
         torch.cuda.reset_peak_memory_stats()
-        compile_stats = torch._dynamo.utils.counters["stats"]
-        graphs_before = compile_stats["unique_graphs"]
+        compile_stats = torch._dynamo.utils.counters['stats']
+        graphs_before = compile_stats['unique_graphs']
 
         # CUDA Event 只统计 GPU 执行时间。
         start = torch.cuda.Event(enable_timing=True)
@@ -340,25 +338,25 @@ def benchmark(
         batch_ms = []
         for index in range(args.repeats):
             start.record()
-            for timestep in timesteps[index * args.iterations:(index + 1) * args.iterations]:
+            for timestep in timesteps[index * args.iterations : (index + 1) * args.iterations]:
                 forward(*inputs[:-1], timestep)
             end.record()
             end.synchronize()
             batch_ms.append(start.elapsed_time(end) / args.iterations)
 
         # 计时阶段不应再触发编译。
-        if mode == "compile":
-            new_graphs = compile_stats["unique_graphs"] - graphs_before
-            print(f"{label} compile_scope=transformer_block new_graphs={new_graphs}", flush=True)
-            assert new_graphs == 0, f"{label} compiled new graphs during timed batches"
+        if mode == 'compile':
+            new_graphs = compile_stats['unique_graphs'] - graphs_before
+            print(f'{label} compile_scope=transformer_block new_graphs={new_graphs}', flush=True)
+            assert new_graphs == 0, f'{label} compiled new graphs during timed batches'
 
     # 中位数降低偶发抖动的影响。
     median_ms = median(batch_ms)
     peak_gib = torch.cuda.max_memory_allocated() / 2**30
-    forwards = 2 if workload == "cfg" else 1
+    forwards = 2 if workload == 'cfg' else 1
     print(
-        f"{label} median_ms={median_ms:.3f} forwards_per_s={1000 * forwards / median_ms:.3f} "
-        f"batch_ms={[round(ms, 3) for ms in batch_ms]} peak_allocated_gib={peak_gib:.3f}",
+        f'{label} median_ms={median_ms:.3f} forwards_per_s={1000 * forwards / median_ms:.3f} '
+        f'batch_ms={[round(ms, 3) for ms in batch_ms]} peak_allocated_gib={peak_gib:.3f}',
         flush=True,
     )
     return median_ms
@@ -387,10 +385,10 @@ def measure_model(
 
     # 保存 compile 前的 eager 输出作为正确性基准。
     for workload in args.workloads:
-        inputs = (latents, text) if workload == "single" else (latents, text, negative_text)
+        inputs = (latents, text) if workload == 'single' else (latents, text, negative_text)
         next_inputs = tuple(tensor.roll(1, dims=1) for tensor in inputs) + (timesteps[-1],)
         probes[workload] = (inputs + (timesteps[0],), next_inputs)
-        if "compile" in args.modes:
+        if 'compile' in args.modes:
             forward = make_workload(name, model, img_shapes, args.text_tokens, workload)
             with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
                 compile_reference[workload] = [
@@ -400,26 +398,26 @@ def measure_model(
 
     for mode in args.modes:
         # 只编译重复的 Transformer block。
-        if mode == "compile":
+        if mode == 'compile':
             for block in model.transformer_blocks:
-                block.compile(dynamic=False, options={"triton.cudagraphs": False})
+                block.compile(dynamic=False, options={'triton.cudagraphs': False})
 
         for workload in args.workloads:
             forward = make_workload(name, model, img_shapes, args.text_tokens, workload)
             inputs, next_inputs = probes[workload]
 
             # 融合 CFG 应与两次独立 forward 一致。
-            if name == "local" and mode == "eager" and workload == "cfg":
+            if name == 'local' and mode == 'eager' and workload == 'cfg':
                 single = make_forward(name, model, img_shapes, args.text_tokens)
                 for probe in (inputs, next_inputs, inputs):
                     image, positive_text, negative_text, timestep = probe
                     positive, negative = forward(*probe)
                     expected_positive = single(image, positive_text, timestep)
                     expected_negative = single(image, negative_text, timestep)
-                    check_outputs("local CFG positive", positive, expected_positive, failures)
-                    check_outputs("local CFG negative", negative, expected_negative, failures)
+                    check_outputs('local CFG positive', positive, expected_positive, failures)
+                    check_outputs('local CFG negative', negative, expected_negative, failures)
 
-            if mode == "compile":
+            if mode == 'compile':
                 with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
                     references = compile_reference[workload]
                     for probe, expected in zip(probes[workload], references, strict=True):
@@ -427,7 +425,7 @@ def measure_model(
                         for i, (actual, reference) in enumerate(
                             zip(observed, expected, strict=True)
                         ):
-                            label = f"{name} compile workload={workload} output={i}"
+                            label = f'{name} compile workload={workload} output={i}'
                             check_outputs(label, actual.cpu(), reference, failures)
 
             results[mode, workload] = benchmark(
@@ -439,60 +437,60 @@ def measure_model(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Compare the Qwen-Image DiT with pinned SGLang on one CUDA GPU."
+        description='Compare the Qwen-Image DiT with pinned SGLang on one CUDA GPU.'
     )
     parser.add_argument(
-        "checkpoint", type=Path, help="Local Diffusers transformer checkpoint directory"
+        'checkpoint', type=Path, help='Local Diffusers transformer checkpoint directory'
     )
     parser.add_argument(
-        "--sglang-revision-file", type=Path, help="REVISION file beside pinned source"
+        '--sglang-revision-file', type=Path, help='REVISION file beside pinned source'
     )
     parser.add_argument(
-        "--models", nargs="+", choices=("local", "sglang"), default=("local", "sglang")
+        '--models', nargs='+', choices=('local', 'sglang'), default=('local', 'sglang')
     )
     parser.add_argument(
-        "--disable-linear-gelu", action="store_true", help="Disable the local linear + GELU fusion"
+        '--disable-linear-gelu', action='store_true', help='Disable the local linear + GELU fusion'
     )
-    modes = ("eager", "graph", "compile")
-    workloads = ("single", "cfg")
-    parser.add_argument("--modes", nargs="+", choices=modes, default=modes)
-    parser.add_argument("--workloads", nargs="+", choices=workloads, default=workloads)
-    parser.add_argument("--image-size", type=int, default=1024)
-    parser.add_argument("--text-tokens", type=int, default=256)
-    parser.add_argument("--warmup", type=int, default=4)
-    parser.add_argument("--iterations", type=int, default=10)
-    parser.add_argument("--repeats", type=int, default=3)
+    modes = ('eager', 'graph', 'compile')
+    workloads = ('single', 'cfg')
+    parser.add_argument('--modes', nargs='+', choices=modes, default=modes)
+    parser.add_argument('--workloads', nargs='+', choices=workloads, default=workloads)
+    parser.add_argument('--image-size', type=int, default=1024)
+    parser.add_argument('--text-tokens', type=int, default=256)
+    parser.add_argument('--warmup', type=int, default=4)
+    parser.add_argument('--iterations', type=int, default=10)
+    parser.add_argument('--repeats', type=int, default=3)
     args = parser.parse_args()
 
     # Regional compilation 会原地修改模型，因此固定执行顺序。
     args.modes = [mode for mode in modes if mode in args.modes]
 
-    if "sglang" in args.models and args.sglang_revision_file is None:
-        parser.error("--sglang-revision-file is required for SGLang")
+    if 'sglang' in args.models and args.sglang_revision_file is None:
+        parser.error('--sglang-revision-file is required for SGLang')
     assert args.image_size > 0 and args.image_size % 16 == 0
     assert args.text_tokens > 25 and min(args.warmup, args.iterations, args.repeats) > 0
     assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()
 
-    config = json.loads((args.checkpoint / "config.json").read_text())
-    output_channels = config["patch_size"]**2 * (config["out_channels"] or config["in_channels"])
+    config = json.loads((args.checkpoint / 'config.json').read_text())
+    output_channels = config['patch_size'] ** 2 * (config['out_channels'] or config['in_channels'])
     grid_size = args.image_size // 16
     img_shapes = [[(1, grid_size, grid_size)]]
 
     # 固定随机输入，保证各实现使用相同 workload。
     generator = torch.Generator(device=DEVICE).manual_seed(42)
-    tensor_kwargs = {"device": DEVICE, "dtype": DTYPE, "generator": generator}
-    latents = torch.randn(1, grid_size**2, config["in_channels"], **tensor_kwargs)
-    text = torch.randn(1, args.text_tokens, config["joint_attention_dim"], **tensor_kwargs)
+    tensor_kwargs = {'device': DEVICE, 'dtype': DTYPE, 'generator': generator}
+    latents = torch.randn(1, grid_size**2, config['in_channels'], **tensor_kwargs)
+    text = torch.randn(1, args.text_tokens, config['joint_attention_dim'], **tensor_kwargs)
     negative_text = torch.randn(text.shape, **tensor_kwargs)
 
     gpu = torch.cuda.get_device_name(DEVICE)
     capability = torch.cuda.get_device_capability(DEVICE)
     print(
-        f"gpu={gpu} capability={capability} "
-        f"torch={torch.__version__} cuda={torch.version.cuda} diffusers={diffusers.__version__} "
-        f"dtype=bf16 timing_backend=sdpa_flash batch=1 image_tokens={latents.shape[1]} "
-        f"text_tokens={text.shape[1]} warmup={args.warmup} iterations={args.iterations} "
-        f"repeats={args.repeats} checkpoint={args.checkpoint}",
+        f'gpu={gpu} capability={capability} '
+        f'torch={torch.__version__} cuda={torch.version.cuda} diffusers={diffusers.__version__} '
+        f'dtype=bf16 timing_backend=sdpa_flash batch=1 image_tokens={latents.shape[1]} '
+        f'text_tokens={text.shape[1]} warmup={args.warmup} iterations={args.iterations} '
+        f'repeats={args.repeats} checkpoint={args.checkpoint}',
         flush=True,
     )
 
@@ -501,11 +499,11 @@ def main() -> None:
     reference = diffusers.QwenImageTransformer2DModel.from_pretrained(
         args.checkpoint, torch_dtype=DTYPE, device_map=DEVICE, local_files_only=True
     ).eval()
-    reference.set_attention_backend("native")
+    reference.set_attention_backend('native')
     expected_parameters = sum(parameter.numel() for parameter in reference.parameters())
-    print(f"diffusers parameters={expected_parameters:,}", flush=True)
+    print(f'diffusers parameters={expected_parameters:,}', flush=True)
     reference_outputs = run_parity(
-        "diffusers", reference, latents, text, img_shapes, output_channels
+        'diffusers', reference, latents, text, img_shapes, output_channels
     )
     del reference
     gc.collect()
@@ -516,23 +514,23 @@ def main() -> None:
     parity_errors = {}
     rendezvous = TemporaryDirectory()
     for name in args.models:
-        if name == "sglang":
+        if name == 'sglang':
             model = load_sglang(args.checkpoint, args.sglang_revision_file, rendezvous.name)
         else:
             model = QwenImageTransformer2DModel.from_pretrained(
                 args.checkpoint, torch_dtype=DTYPE, device_map=DEVICE, local_files_only=True
             ).eval()
-            model.set_attention_backend("native")
+            model.set_attention_backend('native')
             model.enable_inference_optimizations(fuse_linear_gelu=not args.disable_linear_gelu)
             enabled_blocks = sum(block._fuse_linear_gelu for block in model.transformer_blocks)
             print(
-                f"local_linear_gelu_enabled="
-                f"{2 * enabled_blocks}/{2 * len(model.transformer_blocks)} sites",
+                f'local_linear_gelu_enabled='
+                f'{2 * enabled_blocks}/{2 * len(model.transformer_blocks)} sites',
                 flush=True,
             )
 
         parameters = sum(parameter.numel() for parameter in model.parameters())
-        print(f"{name} parameters={parameters:,}", flush=True)
+        print(f'{name} parameters={parameters:,}', flush=True)
         assert parameters == expected_parameters
         outputs = run_parity(name, model, latents, text, img_shapes, output_channels)
         parity_errors[name] = check_reference(name, outputs, reference_outputs, failures)
@@ -546,10 +544,10 @@ def main() -> None:
     # 延迟之比等价于 local 相对 SGLang 的吞吐率。
     for mode in args.modes:
         for workload in args.workloads:
-            if "local" in results and "sglang" in results:
-                ratio = results["sglang"][mode, workload] / results["local"][mode, workload]
+            if 'local' in results and 'sglang' in results:
+                ratio = results['sglang'][mode, workload] / results['local'][mode, workload]
                 print(
-                    f"mode={mode} workload={workload} local_over_sglang_throughput={ratio:.4f}",
+                    f'mode={mode} workload={workload} local_over_sglang_throughput={ratio:.4f}',
                     flush=True,
                 )
 
@@ -565,18 +563,18 @@ def main() -> None:
     rendezvous.cleanup()
 
     # local 的误差不得高于参与对比的 SGLang。
-    if "local" in parity_errors and "sglang" in parity_errors:
+    if 'local' in parity_errors and 'sglang' in parity_errors:
         for timestep, local_l2, sglang_l2 in zip(
-            PARITY_TIMESTEPS, parity_errors["local"], parity_errors["sglang"], strict=True
+            PARITY_TIMESTEPS, parity_errors['local'], parity_errors['sglang'], strict=True
         ):
             if local_l2 > sglang_l2:
                 failures.append(
-                    f"timestep={timestep} local_relative_l2={local_l2:.8g} "
-                    f"exceeds sglang_relative_l2={sglang_l2:.8g}"
+                    f'timestep={timestep} local_relative_l2={local_l2:.8g} '
+                    f'exceeds sglang_relative_l2={sglang_l2:.8g}'
                 )
 
-    assert not failures, "\n".join(failures)
+    assert not failures, '\n'.join(failures)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

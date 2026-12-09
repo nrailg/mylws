@@ -19,30 +19,32 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import toggle
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
 
-DEVICE = torch.device("cuda:0")
+DEVICE = torch.device('cuda:0')
 DTYPE = torch.bfloat16
-SGLANG_REVISION = "297e54fd105e974cdf401e5b4d20253a22c16f90"
+SGLANG_REVISION = '297e54fd105e974cdf401e5b4d20253a22c16f90'
 
 
 def load_sglang(checkpoint: Path, rendezvous: str) -> torch.nn.Module:
-    revision_path = Path(sglang.__file__).resolve().parents[2] / "REVISION"
+    revision_path = Path(sglang.__file__).resolve().parents[2] / 'REVISION'
     assert revision_path.read_text().strip() == SGLANG_REVISION
-    print(f"sglang_revision={SGLANG_REVISION} source={sglang.__file__}", flush=True)
+    print(f'sglang_revision={SGLANG_REVISION} source={sglang.__file__}', flush=True)
 
     set_global_server_args(
-        ServerArgs(model_path=str(checkpoint), pipeline_config=QwenImagePipelineConfig(), num_gpus=1)
+        ServerArgs(
+            model_path=str(checkpoint), pipeline_config=QwenImagePipelineConfig(), num_gpus=1
+        )
     )
     maybe_init_distributed_environment_and_model_parallel(
-        tp_size=1, sp_size=1, distributed_init_method=f"file://{rendezvous}/rank0"
+        tp_size=1, sp_size=1, distributed_init_method=f'file://{rendezvous}/rank0'
     )
     global_force_attn_backend(AttentionBackendEnum.TORCH_SDPA)
-    hf_config = json.loads((checkpoint / "config.json").read_text())
+    hf_config = json.loads((checkpoint / 'config.json').read_text())
     dit_config = QwenImageDitConfig()
     dit_config.update_model_arch(hf_config)
     model = maybe_load_fsdp_model(
         SGLangTransformer,
-        {"config": dit_config, "hf_config": hf_config},
-        [str(path) for path in sorted(checkpoint.glob("*.safetensors"))],
+        {'config': dit_config, 'hf_config': hf_config},
+        [str(path) for path in sorted(checkpoint.glob('*.safetensors'))],
         DEVICE,
         hsdp_replicate_dim=1,
         hsdp_shard_dim=1,
@@ -50,7 +52,7 @@ def load_sglang(checkpoint: Path, rendezvous: str) -> torch.nn.Module:
         reduce_dtype=torch.float32,
     ).eval()
 
-    toggle_quality_fusions([model], "lossless")
+    toggle_quality_fusions([model], 'lossless')
     return model
 
 

@@ -70,14 +70,18 @@ class _ChunkedDeepEP(torch.autograd.Function):
             event.current_stream_wait()
             layout = local_ids if prepare_fn is None else prepare_fn(local_ids, counts)
             saved_start = len(saved)
-            with torch.profiler.record_function("chunked_deepep::forward_experts"), torch.autocast(
-                device_type="cuda",
-                enabled=False,
+            with (
+                torch.profiler.record_function('chunked_deepep::forward_experts'),
+                torch.autocast(
+                    device_type='cuda',
+                    enabled=False,
+                ),
             ):
                 if needs_grad:
                     # Bridge saved tensors through the outer checkpoint/offload hooks.
-                    with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(
-                        pack, unpack
+                    with (
+                        torch.enable_grad(),
+                        torch.autograd.graph.saved_tensors_hooks(pack, unpack),
                     ):
                         anchor = rows.new_empty(0, requires_grad=True)
                         leaves = (
@@ -85,13 +89,16 @@ class _ChunkedDeepEP(torch.autograd.Function):
                             _ExpertInput.apply(local_weights.detach(), anchor),
                             *(
                                 _ExpertInput.apply(p.detach(), anchor)
-                                if p.requires_grad else p.detach() for p in params
+                                if p.requires_grad
+                                else p.detach()
+                                for p in params
                             ),
                         )
                         local_output = expert_fn(leaves[0], layout, leaves[1], *leaves[2:])
                         edges = tuple(
                             torch.autograd.graph.get_gradient_edge(p)
-                            for p in leaves if p.requires_grad
+                            for p in leaves
+                            if p.requires_grad
                         )
                         graphs.append((torch.autograd.graph.get_gradient_edge(local_output), edges))
                 else:
@@ -133,11 +140,9 @@ class _ChunkedDeepEP(torch.autograd.Function):
         grad_chunks = [grad.contiguous() for grad in grad_output.split(ctx.sizes)]
         pending = [
             buffer.dispatch(
-                grad.contiguous(),
-                handle=handle,
-                previous_event=buffer.capture(),
-                async_finish=True
-            ) for grad, handle in zip(grad_chunks, ctx.handles)
+                grad.contiguous(), handle=handle, previous_event=buffer.capture(), async_finish=True
+            )
+            for grad, handle in zip(grad_chunks, ctx.handles)
         ]
         returned, keepalive, param_grads = [], [], [None] * len(ctx.param_meta)
         ep_chunk_count = len(ctx.sizes)
@@ -145,7 +150,7 @@ class _ChunkedDeepEP(torch.autograd.Function):
             local_grad, _, _, _, _, event = pending[i]
             event.current_stream_wait()
             output_edge, edges = ctx.graphs[i]
-            with torch.profiler.record_function("chunked_deepep::backward_experts"):
+            with torch.profiler.record_function('chunked_deepep::backward_experts'):
                 grads = torch.autograd.grad(
                     output_edge, edges, local_grad, allow_unused=True, retain_graph=keep_graph
                 )
@@ -191,8 +196,18 @@ class _ChunkedDeepEP(torch.autograd.Function):
             if requires_grad and param_grads[j] is None:
                 param_grads[j] = torch.zeros(shape, dtype=dtype, device=device)
         del ctx.active_saved
-        return torch.cat(dxs
-                        ), None, torch.cat(dws), None, None, None, None, None, None, *param_grads
+        return (
+            torch.cat(dxs),
+            None,
+            torch.cat(dws),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            *param_grads,
+        )
 
 
 def chunked_deepep(
@@ -244,19 +259,24 @@ def chunked_deepep(
         If token/routing shapes, devices or dtypes do not match the contract.
     """
     if (
-        hidden_states.ndim != 2 or expert_indices.ndim != 2 or
-        routing_weights.shape != expert_indices.shape or
-        expert_indices.shape[0] != hidden_states.shape[0] or expert_indices.shape[1] == 0
+        hidden_states.ndim != 2
+        or expert_indices.ndim != 2
+        or routing_weights.shape != expert_indices.shape
+        or expert_indices.shape[0] != hidden_states.shape[0]
+        or expert_indices.shape[1] == 0
     ):
-        raise ValueError("chunked_deepep expects hidden [N,H] and indices/weights [N,K]")
+        raise ValueError('chunked_deepep expects hidden [N,H] and indices/weights [N,K]')
     if (
-        not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16 or
-        expert_indices.device != hidden_states.device or
-        routing_weights.device != hidden_states.device or expert_indices.dtype != torch.int64 or
-        not routing_weights.is_floating_point() or num_experts <= 0
+        not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or expert_indices.device != hidden_states.device
+        or routing_weights.device != hidden_states.device
+        or expert_indices.dtype != torch.int64
+        or not routing_weights.is_floating_point()
+        or num_experts <= 0
     ):
         raise ValueError(
-            "chunked_deepep requires BF16 CUDA rows, int64 indices and floating weights"
+            'chunked_deepep requires BF16 CUDA rows, int64 indices and floating weights'
         )
     return _ChunkedDeepEP.apply(
         hidden_states.contiguous(),
@@ -265,9 +285,11 @@ def chunked_deepep(
         num_experts,
         buffer,
         expert_fn,
-        torch.is_grad_enabled() and (
-            hidden_states.requires_grad or routing_weights.requires_grad or
-            any(p.requires_grad for p in parameters)
+        torch.is_grad_enabled()
+        and (
+            hidden_states.requires_grad
+            or routing_weights.requires_grad
+            or any(p.requires_grad for p in parameters)
         ),
         prepare_fn,
         num_chunks,

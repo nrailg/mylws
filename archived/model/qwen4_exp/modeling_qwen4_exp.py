@@ -50,7 +50,11 @@ from transformers.modeling_outputs import (
     MultimodalMoeCausalLMOutputWithPast,
 )
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
+from transformers.modeling_utils import (
+    ALL_ATTENTION_FUNCTIONS,
+    PreTrainedModel,
+    slice_logits_to_keep,
+)
 from transformers.models.auto import AutoModel
 from transformers.processing_utils import Unpack
 from transformers.utils import (
@@ -90,8 +94,8 @@ class Qwen4ExpBaseModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     @property
     def image_hidden_states(self):
         logger.warning_once(
-            "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            '`image_hidden_states` is deprecated and will return a list of all hidden '
+            'states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features.'
         )
         return self.image_outputs.pooler_output
 
@@ -104,15 +108,15 @@ class Qwen4ExpTextRotaryEmbedding(nn.Module):
 
         self.config = config
 
-        self.rope_type = self.config.rope_parameters["rope_type"]
+        self.rope_type = self.config.rope_parameters['rope_type']
         rope_init_fn: Callable = self.compute_default_rope_parameters
-        if self.rope_type != "default":
+        if self.rope_type != 'default':
             rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
         inv_freq, self.attention_scaling = rope_init_fn(self.config)
 
         self.inv_freq = nn.Buffer(inv_freq, persistent=False)
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
-        self.mrope_section = config.rope_parameters.get("mrope_section", [11, 11, 10])
+        self.mrope_section = config.rope_parameters.get('mrope_section', [11, 11, 10])
 
     @staticmethod
     def compute_default_rope_parameters(
@@ -127,9 +131,11 @@ class Qwen4ExpTextRotaryEmbedding(nn.Module):
             Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
-        base = config.rope_parameters["rope_theta"]
-        partial_rotary_factor = config.rope_parameters.get("partial_rotary_factor", 1.0)
-        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        base = config.rope_parameters['rope_theta']
+        partial_rotary_factor = config.rope_parameters.get('partial_rotary_factor', 1.0)
+        head_dim = (
+            getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
+        )
         dim = int(head_dim * partial_rotary_factor)
 
         attention_factor = 1.0  # Unused in this type of RoPE
@@ -142,7 +148,9 @@ class Qwen4ExpTextRotaryEmbedding(nn.Module):
         # In contrast to other models, Qwen4ExpText has different position ids for the grids
         # So position_ids is broadcast to (3, bs, positions) and freqs has shape (3, bs, positions, dim // 2)
         position_ids = position_ids.expand(3, -1, -1)
-        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        freqs = position_ids[..., None].float() * self.inv_freq.to(
+            device=x.device, dtype=torch.float
+        )
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
 
@@ -169,7 +177,7 @@ class Qwen4ExpTextRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.zeros(dim))
         self.group_size = group_size
         if group_size is not None and dim % group_size != 0:
-            raise ValueError(f"hidden_size ({dim}) must be divisible by group_size ({group_size}).")
+            raise ValueError(f'hidden_size ({dim}) must be divisible by group_size ({group_size}).')
 
     def _norm(self, x: torch.Tensor) -> torch.Tensor:
         if self.group_size is not None:
@@ -185,13 +193,13 @@ class Qwen4ExpTextRMSNorm(nn.Module):
         return output.type_as(x)
 
     def extra_repr(self):
-        return f"{tuple(self.weight.shape)}, eps={self.eps}"
+        return f'{tuple(self.weight.shape)}, eps={self.eps}'
 
 
 # NOTE: the FLA package does not re-cast to `input_dtype` in its implementation, maybe we should do the same
-@use_kernel_forward_from_hub("RMSNormGated")
+@use_kernel_forward_from_hub('RMSNormGated')
 class Qwen4ExpTextRMSNormGated(nn.Module):
-    def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = "silu") -> None:
+    def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = 'silu') -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
@@ -221,7 +229,7 @@ def apply_mask_to_padding_states(hidden_states, attention_mask):
     return hidden_states
 
 
-@use_kernel_func_from_hub_with_fallback("causal_conv1d_update", "causal_conv1d")
+@use_kernel_func_from_hub_with_fallback('causal_conv1d_update', 'causal_conv1d')
 def causal_conv1d_update(
     hidden_states: torch.Tensor,
     conv_state: torch.Tensor,
@@ -241,7 +249,7 @@ def causal_conv1d_update(
     return out.to(hidden_states.dtype)
 
 
-@use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "causal_conv1d")
+@use_kernel_func_from_hub_with_fallback('causal_conv1d_fn', 'causal_conv1d')
 def causal_conv1d_fn(
     hidden_states: torch.Tensor,
     weight: nn.Parameter,
@@ -272,7 +280,7 @@ def l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6):
     return x * inv_norm
 
 
-@use_kernel_func_from_hub_with_fallback("chunk_gated_delta_rule", "fla")
+@use_kernel_func_from_hub_with_fallback('chunk_gated_delta_rule', 'fla')
 def torch_chunk_gated_delta_rule(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -306,8 +314,15 @@ def torch_chunk_gated_delta_rule(
     batch_size, sequence_length, num_k_heads, k_head_dim = key.shape
     num_v_heads, v_head_dim = value.shape[-2:]
     recurrent_state_shape = (batch_size, num_v_heads, k_head_dim, v_head_dim)
-    padded_output_shape = (batch_size, num_v_heads, -1, v_head_dim)  # -1 is the padded sequence length
-    decay = g  # rename for clarity: argument name must stay "g" to match flash_linear_attention's API
+    padded_output_shape = (
+        batch_size,
+        num_v_heads,
+        -1,
+        v_head_dim,
+    )  # -1 is the padded sequence length
+    decay = (
+        g  # rename for clarity: argument name must stay "g" to match flash_linear_attention's API
+    )
 
     # Grouped value attention: each query/key head serves num_v_heads // num_k_heads consecutive value heads
     if num_k_heads != num_v_heads:
@@ -342,12 +357,15 @@ def torch_chunk_gated_delta_rule(
 
     # Reshape all tensors to chunk the sequence dimension (adds a new dimension of size chunk_size)
     query, key, k_beta, v_beta = [
-        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, k_beta, v_beta)
+        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1])
+        for x in (query, key, k_beta, v_beta)
     ]
     decay = decay.reshape(decay.shape[0], decay.shape[1], -1, chunk_size)
 
     # Create a chunk-sized strictly upper triangular mask, ie. the mask of what a causal chunk may not attend to
-    strictly_upper_mask = torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device).triu(1)
+    strictly_upper_mask = torch.ones(
+        chunk_size, chunk_size, dtype=torch.bool, device=query.device
+    ).triu(1)
 
     # Cumulative decay within each chunk (dim 3 is the position inside the chunk). Since decay is in log space,
     # cum_decay[..., t] is the log of a product of decays between the start of the chunk and position t
@@ -357,8 +375,10 @@ def torch_chunk_gated_delta_rule(
     # The pairwise decays: pairwise_decay[..., i, j] = exp(cum_decay_i - cum_decay_j) is the decay accumulated between
     # positions j and i of a chunk. Positive values are masked to -inf before exp to avoid overflow
     pairwise_decay = cum_decay.unsqueeze(4) - cum_decay.unsqueeze(3)
-    pairwise_decay = pairwise_decay.masked_fill(strictly_upper_mask, float("-inf"))
-    pairwise_decay = pairwise_decay.exp()  # with the exp, we exit log space, so we can apply this decay to the states
+    pairwise_decay = pairwise_decay.masked_fill(strictly_upper_mask, float('-inf'))
+    pairwise_decay = (
+        pairwise_decay.exp()
+    )  # with the exp, we exit log space, so we can apply this decay to the states
 
     # Compute auxiliary tensors: the Upper Triangular (ut) transform system and the intra-chunk attn (QK dot product)
     ut_system = (k_beta @ key.transpose(-1, -2)) * pairwise_decay
@@ -372,19 +392,29 @@ def torch_chunk_gated_delta_rule(
 
     # Not all export targets support the fast triangular solver, so we build the inverse by forward substitution then
     if not is_torchdynamo_exporting():
-        new_values = torch.linalg.solve_triangular(ut_system, v_beta, upper=False, unitriangular=True)
-        k_cumdecay = torch.linalg.solve_triangular(ut_system, decayed_k_beta, upper=False, unitriangular=True)
+        new_values = torch.linalg.solve_triangular(
+            ut_system, v_beta, upper=False, unitriangular=True
+        )
+        k_cumdecay = torch.linalg.solve_triangular(
+            ut_system, decayed_k_beta, upper=False, unitriangular=True
+        )
     else:
-        ut_system = -ut_system.tril(-1)  # ut_system is masked to only keep the strictly lower triangle
+        ut_system = -ut_system.tril(
+            -1
+        )  # ut_system is masked to only keep the strictly lower triangle
         for i in range(1, chunk_size):
             row = ut_system[..., i, :i].clone()
             sub = ut_system[..., :i, :i].clone()
             ut_system[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-        ut_system = ut_system + torch.eye(chunk_size, dtype=ut_system.dtype, device=ut_system.device)
+        ut_system = ut_system + torch.eye(
+            chunk_size, dtype=ut_system.dtype, device=ut_system.device
+        )
         new_values, k_cumdecay = ut_system @ v_beta, ut_system @ decayed_k_beta
 
     if initial_state is None:
-        last_recurrent_state = torch.zeros(recurrent_state_shape, dtype=new_values.dtype, device=new_values.device)
+        last_recurrent_state = torch.zeros(
+            recurrent_state_shape, dtype=new_values.dtype, device=new_values.device
+        )
     else:
         last_recurrent_state = initial_state.to(new_values)
     core_attn_out = torch.zeros_like(new_values)
@@ -402,7 +432,9 @@ def torch_chunk_gated_delta_rule(
         inter_chunk_attn = query[:, :, i] @ last_recurrent_state
         core_attn_out[:, :, i] = inter_chunk_attn + intra_chunk_attn[:, :, i] @ v_new
         # Update the recurrent state: new recurrent state (S_t+1) = decayed old state (S_t * (I-βkk^T)) + update (βvk^T)
-        last_recurrent_state = last_recurrent_state * chunk_decay[:, :, i] + key[:, :, i].transpose(-1, -2) @ v_new
+        last_recurrent_state = (
+            last_recurrent_state * chunk_decay[:, :, i] + key[:, :, i].transpose(-1, -2) @ v_new
+        )
 
     # Discard the final state if not requested
     last_recurrent_state = None if not output_final_state else last_recurrent_state
@@ -410,11 +442,13 @@ def torch_chunk_gated_delta_rule(
     core_attn_out = core_attn_out.reshape(padded_output_shape)
     core_attn_out = core_attn_out[:, :, :sequence_length]
     # Convert back to the original shape [batch_size, sequence_length, num_v_heads, v_head_dim] and dtype
-    core_attn_out = core_attn_out.transpose(1, 2).to(initial_dtype, memory_format=torch.contiguous_format)
+    core_attn_out = core_attn_out.transpose(1, 2).to(
+        initial_dtype, memory_format=torch.contiguous_format
+    )
     return core_attn_out, last_recurrent_state
 
 
-@use_kernel_func_from_hub_with_fallback("fused_recurrent_gated_delta_rule", "fla")
+@use_kernel_func_from_hub_with_fallback('fused_recurrent_gated_delta_rule', 'fla')
 def torch_recurrent_gated_delta_rule(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -432,7 +466,9 @@ def torch_recurrent_gated_delta_rule(
     initial_dtype = query.dtype
     batch_size, sequence_length, num_k_heads, k_head_dim = key.shape
     num_v_heads, v_head_dim = value.shape[-2:]
-    decay = g  # rename for clarity: argument name must stay "g" to match flash_linear_attention's API
+    decay = (
+        g  # rename for clarity: argument name must stay "g" to match flash_linear_attention's API
+    )
 
     # Grouped value attention: each query/key head serves num_v_heads // num_k_heads consecutive value heads
     if num_k_heads != num_v_heads:
@@ -456,7 +492,9 @@ def torch_recurrent_gated_delta_rule(
     # it is the starting point, otherwise start with a zeroed buffer.
     if initial_state is None:
         recurrent_state_shape = (batch_size, num_v_heads, k_head_dim, v_head_dim)
-        last_recurrent_state = torch.zeros(recurrent_state_shape, dtype=value.dtype, device=value.device)
+        last_recurrent_state = torch.zeros(
+            recurrent_state_shape, dtype=value.dtype, device=value.device
+        )
     else:
         last_recurrent_state = initial_state.to(value)
     core_attn_out = torch.zeros_like(value)
@@ -483,7 +521,12 @@ def torch_recurrent_gated_delta_rule(
 
 
 @use_kernelized_func(
-    [torch_recurrent_gated_delta_rule, torch_chunk_gated_delta_rule, causal_conv1d_fn, causal_conv1d_update]
+    [
+        torch_recurrent_gated_delta_rule,
+        torch_chunk_gated_delta_rule,
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    ]
 )
 class Qwen4ExpTextGatedDeltaNet(nn.Module):
     def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int):
@@ -520,19 +563,23 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         A = torch.empty(self.num_v_heads).uniform_(0.01, 16)
         self.A_log = nn.Parameter(torch.log(A))
         self.norm = Qwen4ExpTextRMSNormGated(
-            self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act
+            self.head_v_dim,
+            eps=self.layer_norm_epsilon,
+            activation=config.output_gate_type or config.hidden_act,
         )
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
 
         self.layer_type = config.layer_types[layer_idx]
 
-        self.in_proj_qkv = nn.Linear(self.hidden_size, self.key_dim * 2 + self.value_dim, bias=False)
+        self.in_proj_qkv = nn.Linear(
+            self.hidden_size, self.key_dim * 2 + self.value_dim, bias=False
+        )
         self.in_proj_z = nn.Linear(self.hidden_size, self.value_dim, bias=False)
         self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
 
-    @force_accelerate_hooks("conv1d")
-    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
+    @force_accelerate_hooks('conv1d')
+    @deprecate_kwarg('cache_params', '5.40.0', new_name='cache')
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -571,7 +618,9 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             )
         else:
             if cache is not None:
-                mixed_qkv = cache.update_conv_state(mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size)
+                mixed_qkv = cache.update_conv_state(
+                    mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size
+                )
 
             mixed_qkv = causal_conv1d_fn(
                 mixed_qkv,
@@ -614,7 +663,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+                cu_seqlens=kwargs.pop('cu_seq_lens_q', None),
                 **kwargs,
             )
         else:
@@ -627,7 +676,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+                cu_seqlens=kwargs.pop('cu_seq_lens_q', None),
                 **kwargs,
             )
 
@@ -710,7 +759,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.q_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         self.k_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -739,7 +788,9 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
 
         # Note that the mask is never None here as we only allow eager and sdpa, and we do not allow sdpa's mask skip
         # It's always 4D with either bool (sdpa) or float (eager) and already gives us the valid indices
-        visible_token_indices = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+        visible_token_indices = (
+            attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+        )
 
         selected_token_indices = torch.full(
             (batch_size, seq_length, self.token_budget + self.compress_ratio - 1),
@@ -755,9 +806,9 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 num_complete_blocks = local_visible_indices.shape[-1] // self.compress_ratio
                 # Compute selected tokens
                 if num_complete_blocks > 0:
-                    block_token_indices = local_visible_indices[: num_complete_blocks * self.compress_ratio].view(
-                        num_complete_blocks, self.compress_ratio
-                    )
+                    block_token_indices = local_visible_indices[
+                        : num_complete_blocks * self.compress_ratio
+                    ].view(num_complete_blocks, self.compress_ratio)
 
                     key_groups = raw_keys[batch_idx].index_select(0, block_token_indices.flatten())
                     key_groups = key_groups.view(*block_token_indices.shape, self.index_head_dim)
@@ -775,23 +826,35 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                     ).transpose(-1, -2)
                     scores = torch.relu(scores).sum(dim=-1) / math.sqrt(self.index_head_dim)
 
-                    selected_block_indices = scores.topk(min(self.block_topk, num_complete_blocks), dim=0).indices
+                    selected_block_indices = scores.topk(
+                        min(self.block_topk, num_complete_blocks), dim=0
+                    ).indices
                     # Remap the indices of the blocks to the indices of individual tokens
-                    selected_tokens = block_token_indices.index_select(0, selected_block_indices).flatten()
+                    selected_tokens = block_token_indices.index_select(
+                        0, selected_block_indices
+                    ).flatten()
                 else:
                     selected_tokens = torch.tensor([], device=hidden_states.device)
                 tail = local_visible_indices[num_complete_blocks * self.compress_ratio :]
                 selected_tokens = torch.cat([selected_tokens, tail]).to(torch.int32)
-                selected_token_indices[batch_idx, query_idx, : selected_tokens.numel()] = selected_tokens
+                selected_token_indices[batch_idx, query_idx, : selected_tokens.numel()] = (
+                    selected_tokens
+                )
 
         # Create the selection mask to combine with the main causal mask
         kv_length = attention_mask.shape[-1]
         selected_token_mask = torch.zeros(
-            (*selected_token_indices.shape[:-1], kv_length + 1), device=attention_mask.device, dtype=torch.bool
+            (*selected_token_indices.shape[:-1], kv_length + 1),
+            device=attention_mask.device,
+            dtype=torch.bool,
         )
         # We absorb all the -1 by scaterring them to the last index that we will drop
-        scatter_indices = torch.where(selected_token_indices >= 0, selected_token_indices, kv_length)
-        selected_token_mask = selected_token_mask.scatter(-1, scatter_indices, True)[..., :kv_length].unsqueeze(1)
+        scatter_indices = torch.where(
+            selected_token_indices >= 0, selected_token_indices, kv_length
+        )
+        selected_token_mask = selected_token_mask.scatter(-1, scatter_indices, True)[
+            ..., :kv_length
+        ].unsqueeze(1)
 
         return selected_token_mask
 
@@ -804,7 +867,9 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+    hidden_states = hidden_states[:, :, None, :, :].expand(
+        batch, num_key_value_heads, n_rep, slen, head_dim
+    )
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
@@ -840,28 +905,38 @@ class Qwen4ExpTextAttention(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.head_dim = getattr(
+            config, 'head_dim', config.hidden_size // config.num_attention_heads
+        )
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = True
         self.q_proj = nn.Linear(
-            config.hidden_size, config.num_attention_heads * self.head_dim * 2, bias=config.attention_bias
+            config.hidden_size,
+            config.num_attention_heads * self.head_dim * 2,
+            bias=config.attention_bias,
         )
         self.k_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_key_value_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.v_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_key_value_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.o_proj = nn.Linear(
-            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+            config.num_attention_heads * self.head_dim,
+            config.hidden_size,
+            bias=config.attention_bias,
         )
         self.q_norm = Qwen4ExpTextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Qwen4ExpTextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.indexer = Qwen4ExpTextQSAIndexer(config, layer_idx)
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -870,13 +945,17 @@ class Qwen4ExpTextAttention(nn.Module):
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        selected_token_mask = self.indexer(hidden_states, position_embeddings, attention_mask, cache)
+        selected_token_mask = self.indexer(
+            hidden_states, position_embeddings, attention_mask, cache
+        )
         # Combine the boolean selection mask with the causal mask (bool for sdpa, float for eager).
         if attention_mask.dtype == torch.bool:
             attention_mask = attention_mask & selected_token_mask
         else:
             # Adding minimum-finite values overflows to -inf and yields NaNs for fully masked queries.
-            attention_mask = attention_mask.masked_fill(~selected_token_mask, torch.finfo(attention_mask.dtype).min)
+            attention_mask = attention_mask.masked_fill(
+                ~selected_token_mask, torch.finfo(attention_mask.dtype).min
+            )
 
         # The cos/sin are the full positions here due to the indexer, so we need to slice to get current positions
         position_embeddings = (x[:, -hidden_states.shape[1] :, :] for x in position_embeddings)
@@ -896,7 +975,9 @@ class Qwen4ExpTextAttention(nn.Module):
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         if cache is not None:
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+            key_states, value_states = cache.update(
+                key_states, value_states, self.layer_idx, kwargs=kwargs
+            )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -925,7 +1006,9 @@ class Qwen4ExpTextMLP(nn.Module):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
-        self.intermediate_size = config.intermediate_size if intermediate_size is None else intermediate_size
+        self.intermediate_size = (
+            config.intermediate_size if intermediate_size is None else intermediate_size
+        )
         self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
@@ -945,8 +1028,12 @@ class Qwen4ExpTextExperts(nn.Module):
         self.num_experts = config.num_experts
         self.hidden_dim = config.hidden_size
         self.intermediate_dim = config.moe_intermediate_size
-        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
-        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.gate_up_proj = nn.Parameter(
+            torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim)
+        )
+        self.down_proj = nn.Parameter(
+            torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim)
+        )
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(
@@ -967,11 +1054,19 @@ class Qwen4ExpTextExperts(nn.Module):
                 continue
             top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
             current_state = hidden_states[token_idx]
-            gate, up = nn.functional.linear(current_state, self.gate_up_proj[expert_idx]).chunk(2, dim=-1)
+            gate, up = nn.functional.linear(current_state, self.gate_up_proj[expert_idx]).chunk(
+                2, dim=-1
+            )
             current_hidden_states = self.act_fn(gate) * up
-            current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
-            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
-            final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
+            current_hidden_states = nn.functional.linear(
+                current_hidden_states, self.down_proj[expert_idx]
+            )
+            current_hidden_states = (
+                current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            )
+            final_hidden_states.index_add_(
+                0, token_idx, current_hidden_states.to(final_hidden_states.dtype)
+            )
 
         return final_hidden_states
 
@@ -989,7 +1084,9 @@ class Qwen4ExpTextTopKRouter(nn.Module):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
         router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
-        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
+        router_top_value, router_indices = torch.topk(
+            router_probs, self.top_k, dim=-1
+        )  # (seq_len, top_k)
         if self.norm_topk_prob:
             router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
         router_top_value = router_top_value.to(router_logits.dtype)
@@ -1002,7 +1099,9 @@ class Qwen4ExpTextSparseMoeBlock(nn.Module):
         super().__init__()
         self.gate = Qwen4ExpTextTopKRouter(config)
         self.experts = Qwen4ExpTextExperts(config)
-        self.shared_expert = Qwen4ExpTextMLP(config, intermediate_size=config.shared_expert_intermediate_size)
+        self.shared_expert = Qwen4ExpTextMLP(
+            config, intermediate_size=config.shared_expert_intermediate_size
+        )
         self.shared_expert_gate = torch.nn.Linear(config.hidden_size, 1, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1012,7 +1111,9 @@ class Qwen4ExpTextSparseMoeBlock(nn.Module):
         _, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
         expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
 
-        shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
+        shared_expert_output = (
+            F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
+        )
 
         expert_output = expert_output + shared_expert_output
         expert_output = expert_output.reshape(batch_size, sequence_length, hidden_dim)
@@ -1025,28 +1126,34 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         hc_hidden_size = self.hc_count * self.hidden_size
-        self.hc_norm = Qwen4ExpTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        self.hc_norm = Qwen4ExpTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps
+        )
         self.input_mix_weight_down = nn.Linear(hc_hidden_size, config.hc_lowrank, bias=False)
         self.input_mix_weight_up = nn.Linear(config.hc_lowrank, hc_hidden_size, bias=False)
-        self.block_inject_weight = nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
+        self.block_inject_weight = (
+            nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
+        )
 
     def forward(
         self, hyper_input: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         if hyper_input.shape[-1] != self.hc_count * self.hidden_size:
             raise ValueError(
-                f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
+                f'Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}.'
             )
         hyper_input_normed = self.hc_norm(hyper_input)
         input_mix_weight = F.silu(self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
         input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
         input_mix_weight = input_mix_weight.unflatten(-1, (self.hc_count, self.hidden_size))
-        mixed_input = (input_mix_weight * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))).mean(
-            dim=-2
-        )
+        mixed_input = (
+            input_mix_weight * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))
+        ).mean(dim=-2)
         if self.block_inject_weight is None:
             return mixed_input
-        injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed) / self.hc_count)
+        injection_weights = 2 * torch.sigmoid(
+            self.block_inject_weight(hyper_input_normed) / self.hc_count
+        )
         return mixed_input, hyper_input, injection_weights
 
 
@@ -1064,7 +1171,9 @@ def _splitmix64(value: int) -> int:
     return (value ^ (value >> 31)) & _MASK64
 
 
-def _build_layer_multipliers(unigram_vocab_size, ngram_size, ple_layer_index, seed: int) -> torch.Tensor:
+def _build_layer_multipliers(
+    unigram_vocab_size, ngram_size, ple_layer_index, seed: int
+) -> torch.Tensor:
     max_long = (1 << 63) - 1
     multiplier_max = max_long // max(unigram_vocab_size, 1)
     half_bound = max(1, multiplier_max // 2)
@@ -1097,7 +1206,13 @@ def _find_nth_prime_after(start: int, count: int) -> int:
 
 
 class Qwen4ExpTextNGramEmbedding(nn.Module):
-    def __init__(self, config: Qwen4ExpTextConfig, embedding_dim: int, layer_idx: int, ple_layer_index: int = 0):
+    def __init__(
+        self,
+        config: Qwen4ExpTextConfig,
+        embedding_dim: int,
+        layer_idx: int,
+        ple_layer_index: int = 0,
+    ):
         super().__init__()
         self.layer_idx = layer_idx
         self.ngram_size = config.ngram_size
@@ -1110,7 +1225,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         head_dim_per_ngram = embedding_dim // self.ngram_heads
         self.seed = config.seed
         # CODEPATH: @ArthurZucker fix flagging for no reason here
-        self.eos_token_id = config.eos_token_id[0] if isinstance(config.eos_token_id, list) else config.eos_token_id
+        self.eos_token_id = (
+            config.eos_token_id[0] if isinstance(config.eos_token_id, list) else config.eos_token_id
+        )
 
         self.head_vocab_sizes = []
         self.head_offsets = []
@@ -1123,12 +1240,18 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             self.total_vocab_size += size
 
         self.layer_multipliers = nn.Buffer(
-            _build_layer_multipliers(self.unigram_vocab_size, self.ngram_size, self.ple_layer_index, self.seed)
+            _build_layer_multipliers(
+                self.unigram_vocab_size, self.ngram_size, self.ple_layer_index, self.seed
+            )
         )
-        self.ngram_heads_vocab_sizes = nn.Buffer(torch.tensor(self.head_vocab_sizes, dtype=torch.long))
+        self.ngram_heads_vocab_sizes = nn.Buffer(
+            torch.tensor(self.head_vocab_sizes, dtype=torch.long)
+        )
         self.ngram_heads_offsets = nn.Buffer(torch.tensor(self.head_offsets, dtype=torch.long))
         ngram_vocab_divisor = config.make_ngram_vocab_size_divisible_by
-        padded_vocab_size = math.ceil(self.total_vocab_size / ngram_vocab_divisor) * ngram_vocab_divisor
+        padded_vocab_size = (
+            math.ceil(self.total_vocab_size / ngram_vocab_divisor) * ngram_vocab_divisor
+        )
         self.ngram_embedding = nn.Embedding(padded_vocab_size, head_dim_per_ngram)
 
     def _shift_right_ignore_eos(self, token_ids: torch.Tensor, shift: int) -> torch.Tensor:
@@ -1138,7 +1261,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         positions = torch.arange(seq_len, device=token_ids.device, dtype=torch.long)
         eos_positions = torch.where(token_ids == self.eos_token_id, positions, -1)
         previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
-        previous_eos = torch.cat([eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1)
+        previous_eos = torch.cat(
+            [eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1
+        )
         segment_start = previous_eos + 1
         position_in_segment = positions.unsqueeze(0) - segment_start
         source_positions = positions - shift
@@ -1147,17 +1272,21 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         valid = (position_in_segment >= shift) & (source_positions.unsqueeze(0) >= 0)
         return torch.where(valid, shifted, token_ids.new_full((), self.eos_token_id))
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(self, input_ids: torch.Tensor, cache: Cache | None) -> torch.Tensor:
         input_ids = input_ids.long()
         # This is a trick to store the previous N=self.context_len `input_ids` - indeed the manipulations are identical to storing
         # a past conv_state, so we can use an additional conv_states inside the Cache for it
-        cached_ctx = cache.get_conv_state(self.layer_idx, state_idx=2) if cache is not None else None
+        cached_ctx = (
+            cache.get_conv_state(self.layer_idx, state_idx=2) if cache is not None else None
+        )
 
         if cached_ctx is not None:
             previous_context = cached_ctx.clone()
         else:
-            previous_context = input_ids.new_full((input_ids.shape[0], self.context_len), self.eos_token_id)
+            previous_context = input_ids.new_full(
+                (input_ids.shape[0], self.context_len), self.eos_token_id
+            )
 
         # Store the current input_ids for the next forward
         if cache is not None:
@@ -1166,7 +1295,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             # here we want to pad with eos, so we do it explicitly
             if cached_ctx is None and input_ids.shape[1] < self.context_len:
                 input_ids_to_cache = torch.nn.functional.pad(
-                    input_ids_to_cache, (self.context_len - input_ids.shape[1], 0), value=self.eos_token_id
+                    input_ids_to_cache,
+                    (self.context_len - input_ids.shape[1], 0),
+                    value=self.eos_token_id,
                 )
             _ = cache.update_conv_state(
                 input_ids_to_cache, self.layer_idx, state_idx=2, conv_kernel_size=self.context_len
@@ -1174,7 +1305,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
 
         # Get full token history
         token_history = torch.cat([previous_context, input_ids], dim=-1)
-        shifted_tokens = [self._shift_right_ignore_eos(token_history, shift) for shift in range(self.ngram_size)]
+        shifted_tokens = [
+            self._shift_right_ignore_eos(token_history, shift) for shift in range(self.ngram_size)
+        ]
 
         blocks = []
         for ngram in range(2, self.ngram_size + 1):
@@ -1195,7 +1328,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         # We need explicit device placement here, as the embedding may be skipped from device_map completely (we just need to be
         # careful in the case of offloading to disk)
         execution_device = (
-            self.ngram_embedding.weight.device if self.ngram_embedding.weight.device.type != "meta" else None
+            self.ngram_embedding.weight.device
+            if self.ngram_embedding.weight.device.type != 'meta'
+            else None
         )
         return self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device).flatten(-2)
 
@@ -1215,15 +1350,23 @@ class Qwen4ExpTextPLELayer(nn.Module):
         self.hc_count = config.hc_count
         ple_embed_dim = config.ple_embed_dim
         hc_hidden_size = self.hidden_size * self.hc_count
-        self.ple_embedding = Qwen4ExpTextNGramEmbedding(config, ple_embed_dim, layer_idx, ple_layer_index)
+        self.ple_embedding = Qwen4ExpTextNGramEmbedding(
+            config, ple_embed_dim, layer_idx, ple_layer_index
+        )
         conv_kernel_size = config.ple_conv_kernel_size
         conv_dilation = config.ngram_size
         self.short_conv_state_len = (conv_kernel_size - 1) * conv_dilation
         self.key_proj = nn.Linear(ple_embed_dim, hc_hidden_size, bias=False)
         self.value_proj = nn.Linear(ple_embed_dim, self.hidden_size, bias=False)
-        self.norm_key = Qwen4ExpTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
-        self.norm_query = Qwen4ExpTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
-        self.norm_conv = Qwen4ExpTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        self.norm_key = Qwen4ExpTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps
+        )
+        self.norm_query = Qwen4ExpTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps
+        )
+        self.norm_conv = Qwen4ExpTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps
+        )
         self.conv1d = nn.Conv1d(
             hc_hidden_size,
             hc_hidden_size,
@@ -1239,7 +1382,10 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
         if cache is not None:
             hidden_states = cache.update_conv_state(
-                hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
+                hidden_states,
+                self.layer_idx,
+                state_idx=1,
+                conv_kernel_size=self.short_conv_state_len,
             )
 
         # We always pad and slice due to the dilation in the conv, to make sure we have enough states
@@ -1252,7 +1398,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         hidden_states = hidden_states.transpose(1, 2)
         return hidden_states
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1261,9 +1407,13 @@ class Qwen4ExpTextPLELayer(nn.Module):
         conv_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         embeddings = self.ple_embedding(input_ids, cache)
-        key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
+        key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(
+            -1, (self.hc_count, self.hidden_size)
+        )
         value = self.value_proj(embeddings)
-        query_normed = self.norm_query(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
+        query_normed = self.norm_query(hidden_states).unflatten(
+            -1, (self.hc_count, self.hidden_size)
+        )
         gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
@@ -1280,18 +1430,26 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int):
         super().__init__()
         self.layer_type = config.layer_types[layer_idx]
-        if self.layer_type == "linear_attention":
+        if self.layer_type == 'linear_attention':
             self.linear_attn = Qwen4ExpTextGatedDeltaNet(config, layer_idx)
         else:
             self.self_attn = Qwen4ExpTextAttention(config, layer_idx)
         self.mlp = Qwen4ExpTextSparseMoeBlock(config)
         # CODEPATH: @ArthurZucker fix flagging for no reason here
-        ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
-        self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
+        ple_layer_index = (
+            config.ple_layer_ids.index(layer_idx + 1)
+            if layer_idx + 1 in config.ple_layer_ids
+            else None
+        )
+        self.ple = (
+            Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index)
+            if ple_layer_index is not None
+            else None
+        )
         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1303,11 +1461,15 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         if self.ple is not None:
-            hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask)
+            hidden_states = hidden_states + self.ple(
+                hidden_states, ple_input_ids, cache, conv_mask=conv_mask
+            )
 
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
-        if self.layer_type == "linear_attention":
-            hidden_states = self.linear_attn(hidden_states, cache=cache, attention_mask=conv_mask, **kwargs)
+        if self.layer_type == 'linear_attention':
+            hidden_states = self.linear_attn(
+                hidden_states, cache=cache, attention_mask=conv_mask, **kwargs
+            )
         else:
             hidden_states, _ = self.self_attn(
                 hidden_states,
@@ -1331,12 +1493,14 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
 @auto_docstring
 class Qwen4ExpPreTrainedModel(PreTrainedModel):
     config: Qwen4ExpConfig
-    base_model_prefix = "model"
+    base_model_prefix = 'model'
     supports_gradient_checkpointing = True
     _no_split_modules = None  # will be set on text and vision separately
-    _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
+    _supports_flash_attn = (
+        False  # flash-mla kernels need a bit more work in the way we enable them!
+    )
     _supports_sdpa = True
-    _keys_to_ignore_on_load_unexpected = [r"^mtp.*"]
+    _keys_to_ignore_on_load_unexpected = [r'^mtp.*']
     _can_record_outputs = None  # will be set on text and vision separately
     _is_stateful = True
     _can_compile_fullgraph = True
@@ -1344,7 +1508,7 @@ class Qwen4ExpPreTrainedModel(PreTrainedModel):
     # This embedding is so big (~95 GiB) that on most hardware setups, we must completely skip it from the `device_map` as otherwise
     # it will lead to full model offloading, and memory OOM as accelerate tries to put cpu-offloaded params back on accelerator
     # during forward. Note that if it fits on accelerator (e.g. huge B200 gpus), then it will not be skipped, and will be put on device
-    _no_placement_params = ["ple.ple_embedding.ngram_embedding.weight"]
+    _no_placement_params = ['ple.ple_embedding.ngram_embedding.weight']
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -1353,7 +1517,9 @@ class Qwen4ExpPreTrainedModel(PreTrainedModel):
             # Lower bound kept away from 0 so log(A) never becomes -inf
             init.copy_(
                 module.A_log,
-                torch.empty(module.num_v_heads, device=module.A_log.device).uniform_(0.01, 16).log_(),
+                torch.empty(module.num_v_heads, device=module.A_log.device)
+                .uniform_(0.01, 16)
+                .log_(),
             )
         # We initialize with 0s to be 1 centered as the RMSNorm here does (1 + weight)
         elif isinstance(module, Qwen4ExpTextRMSNorm):
@@ -1367,11 +1533,19 @@ class Qwen4ExpPreTrainedModel(PreTrainedModel):
             init.copy_(
                 module.layer_multipliers,
                 _build_layer_multipliers(
-                    module.unigram_vocab_size, module.ngram_size, module.ple_layer_index, module.seed
+                    module.unigram_vocab_size,
+                    module.ngram_size,
+                    module.ple_layer_index,
+                    module.seed,
                 ),
             )
-            init.copy_(module.ngram_heads_vocab_sizes, torch.tensor(module.head_vocab_sizes, dtype=torch.long))
-            init.copy_(module.ngram_heads_offsets, torch.tensor(module.head_offsets, dtype=torch.long))
+            init.copy_(
+                module.ngram_heads_vocab_sizes,
+                torch.tensor(module.head_vocab_sizes, dtype=torch.long),
+            )
+            init.copy_(
+                module.ngram_heads_offsets, torch.tensor(module.head_offsets, dtype=torch.long)
+            )
         elif isinstance(module, Qwen4ExpTextPLELayer):
             init.zeros_(module.conv1d.weight)
 
@@ -1379,18 +1553,21 @@ class Qwen4ExpPreTrainedModel(PreTrainedModel):
 @auto_docstring
 class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
     config: Qwen4ExpTextConfig
-    _no_split_modules = ["Qwen4ExpTextDecoderLayer"]
+    _no_split_modules = ['Qwen4ExpTextDecoderLayer']
     _can_record_outputs = {
-        "router_logits": OutputRecorder(Qwen4ExpTextTopKRouter, index=0),
-        "attentions": Qwen4ExpTextAttention,
-        "hidden_states": Qwen4ExpTextDecoderLayer,
+        'router_logits': OutputRecorder(Qwen4ExpTextTopKRouter, index=0),
+        'attentions': Qwen4ExpTextAttention,
+        'hidden_states': Qwen4ExpTextDecoderLayer,
     }
 
     def __init__(self, config: Qwen4ExpTextConfig):
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList(
-            [Qwen4ExpTextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+            [
+                Qwen4ExpTextDecoderLayer(config, layer_idx)
+                for layer_idx in range(config.num_hidden_layers)
+            ]
         )
         self.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=config)
         self.hyper_connection_mixer = Qwen4ExpTextGatedResidual(config, use_combine=False)
@@ -1400,7 +1577,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1418,7 +1595,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             `inputs_embeds` are passed instead of `input_ids`.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+            raise ValueError('You must specify exactly one of input_ids or inputs_embeds')
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -1426,7 +1603,9 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # CODEPATH: @ArthurZucker fix flagging for no reason here
         if self.config.ple_layer_ids and ple_input_ids is None:
             # If we do not have input_ids but have ple, we need to revert the embeddings to find back the ids
-            ple_input_ids = input_ids if input_ids is not None else self.reverse_embedding(inputs_embeds)
+            ple_input_ids = (
+                input_ids if input_ids is not None else self.reverse_embedding(inputs_embeds)
+            )
 
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
@@ -1434,7 +1613,9 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # position_ids are the full position_ids here, as the indexer needs full position_embeddings
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = (
+                torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            )
             position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
         elif position_ids.ndim == 2:
             position_ids = position_ids[None, ...].expand(4, position_ids.shape[0], -1)
@@ -1450,29 +1631,29 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
 
         # All indexers share the full 3D positions. Store them on the first indexed layer so cache operations
         # such as reset, crop and beam reordering also update the position history.
-        if cache is not None and "indexed_attention" in self.config.layer_types:
-            indexer_cache = cache.layers[self.config.layer_types.index("indexed_attention")]
+        if cache is not None and 'indexed_attention' in self.config.layer_types:
+            indexer_cache = cache.layers[self.config.layer_types.index('indexed_attention')]
             if indexer_cache.indexer_position_ids is not None:
                 position_ids = torch.cat([indexer_cache.indexer_position_ids, position_ids], dim=-1)
             indexer_cache.indexer_position_ids = position_ids
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": text_position_ids,
+                'config': self.config,
+                'inputs_embeds': inputs_embeds,
+                'attention_mask': attention_mask,
+                'cache': cache,
+                'position_ids': text_position_ids,
                 # Due to the indexer, we always want to create a mask to then simply overlay the indexer mask in each layer - otherwise
                 # we may have to recreate it in each layer if it gets skipped
-                "allow_is_causal_skip": False,
+                'allow_is_causal_skip': False,
             }
             causal_mask_mapping = {
-                "indexed_attention": create_causal_mask(**mask_kwargs),
-                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+                'indexed_attention': create_causal_mask(**mask_kwargs),
+                'linear_attention': create_recurrent_attention_mask(**mask_kwargs),
             }
 
-        conv_mask = causal_mask_mapping.get("linear_attention")
+        conv_mask = causal_mask_mapping.get('linear_attention')
         # CODEPATH: @ArthurZucker fix flagging for no reason here
         if self.config.ple_layer_ids and conv_mask is not None:
             eos_token_id = self.config.eos_token_id
@@ -1487,7 +1668,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
-                attention_mask=causal_mask_mapping["indexed_attention"],
+                attention_mask=causal_mask_mapping['indexed_attention'],
                 conv_mask=conv_mask,
                 cache=cache,
                 ple_input_ids=ple_input_ids,
@@ -1510,15 +1691,17 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # from `inputs_embeds` only as other models (otherwise it would need the value from both embeddings)
         with torch.no_grad():
             input_ids = (
-                (inputs_embeds[:, :, None, :] == self.embed_tokens.weight[None, None, :, :]).all(dim=3).nonzero()[:, 2]
+                (inputs_embeds[:, :, None, :] == self.embed_tokens.weight[None, None, :, :])
+                .all(dim=3)
+                .nonzero()[:, 2]
             )
             try:
                 input_ids = input_ids.view(inputs_embeds.shape[:2])
             except RuntimeError:
                 raise RuntimeError(
-                    "It seems like you tried to call `forward` from `inputs_embeds` without providing `input_ids`, and that "
-                    "the `inputs_embeds` you provided do not exactly match the embedding weights. Since Gemma4 needs to reverse "
-                    "the embedding to compute another embedding, make sure you provide exact `inputs_embeds`"
+                    'It seems like you tried to call `forward` from `inputs_embeds` without providing `input_ids`, and that '
+                    'the `inputs_embeds` you provided do not exactly match the embedding weights. Since Gemma4 needs to reverse '
+                    'the embedding to compute another embedding, make sure you provide exact `inputs_embeds`'
                 )
         return input_ids
 
@@ -1560,7 +1743,7 @@ def load_balancing_loss_func(
     compute_device = gate_logits[0].device
     # Use histc to avoid bincount's device-to-host sync.
     # GPU requires integers for determinism; CPU and MPS require floats for support and determinism.
-    histc_dtype = torch.float32 if compute_device.type in ("cpu", "mps") else torch.int32
+    histc_dtype = torch.float32 if compute_device.type in ('cpu', 'mps') else torch.int32
     tokens_per_expert_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
     router_prob_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
     total_rows = 0.0
@@ -1575,7 +1758,10 @@ def load_balancing_loss_func(
         if attention_mask is None:
             # Count top-k assignments with fixed bounds to avoid a device-to-host sync.
             tokens_per_expert_sum = tokens_per_expert_sum + torch.histc(
-                selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
+                selected_experts.reshape(-1).to(histc_dtype),
+                bins=num_experts,
+                min=0,
+                max=num_experts,
             )
             # Sum of routing probabilities per expert
             router_prob_sum = router_prob_sum + routing_weights.float().sum(dim=0)
@@ -1585,7 +1771,9 @@ def load_balancing_loss_func(
             tokens_per_expert_sum = tokens_per_expert_sum + torch.zeros(
                 num_experts, dtype=torch.float32, device=compute_device
             ).scatter_add_(0, selected_experts.reshape(-1), flat_mask.repeat_interleave(top_k))
-            router_prob_sum = router_prob_sum + (routing_weights.float() * flat_mask.unsqueeze(-1)).sum(dim=0)
+            router_prob_sum = router_prob_sum + (
+                routing_weights.float() * flat_mask.unsqueeze(-1)
+            ).sum(dim=0)
             total_rows = total_rows + flat_mask.sum()
 
     tokens_per_expert = tokens_per_expert_sum / total_rows
@@ -1597,12 +1785,12 @@ def load_balancing_loss_func(
 
 @auto_docstring
 class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
-    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
-    _tp_plan = {"lm_head": "colwise_gather_output"}
-    _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
-    _fsdp_plan = {"lm_head": "keep_full_weight"}
+    _tied_weights_keys = {'lm_head.weight': 'model.embed_tokens.weight'}
+    _tp_plan = {'lm_head': 'colwise_gather_output'}
+    _pp_plan = {'lm_head': (['hidden_states'], ['logits'])}
+    _fsdp_plan = {'lm_head': 'keep_full_weight'}
     config: Qwen4ExpTextConfig
-    _keys_to_ignore_on_load_unexpected = [r"^mtp.*", r"^model.visual.*"]
+    _keys_to_ignore_on_load_unexpected = [r'^mtp.*', r'^model.visual.*']
 
     def __init__(self, config: Qwen4ExpTextConfig):
         super().__init__(config)
@@ -1618,7 +1806,7 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1651,7 +1839,9 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
         ```"""
 
         output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
+            output_router_logits
+            if output_router_logits is not None
+            else self.config.output_router_logits
         )
 
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
@@ -1683,7 +1873,9 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
                 attention_mask,
             )
             if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+                loss += self.router_aux_loss_coef * aux_loss.to(
+                    loss.device
+                )  # make sure to reside in the same device
 
         return MoeCausalLMOutputWithPast(
             loss=loss,
@@ -1707,10 +1899,12 @@ class Qwen4ExpVisionRotaryEmbedding(nn.Module):
         super().__init__()
         self.config = config
 
-        self.rope_type = self.config.rope_parameters["rope_type"]
+        self.rope_type = self.config.rope_parameters['rope_type']
         rope_init_fn: Callable = self.compute_axial_rope_parameters
-        if self.rope_type != "axial":
-            raise ValueError(f"{self.__class__.__name__} supports only axial rope, but requested {self.rope_type}")
+        if self.rope_type != 'axial':
+            raise ValueError(
+                f'{self.__class__.__name__} supports only axial rope, but requested {self.rope_type}'
+            )
         inv_freq, self.attention_scaling = rope_init_fn(self.config)
 
         self.inv_freq = nn.Buffer(inv_freq, persistent=False)
@@ -1729,17 +1923,21 @@ class Qwen4ExpVisionRotaryEmbedding(nn.Module):
             Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
-        base = config.rope_parameters["rope_theta"]
-        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        base = config.rope_parameters['rope_theta']
+        dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
         spatial_dim = dim // 2
 
         attention_factor = 1.0  # Unused in this type of RoPE
-        inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim)
+        )
         return inv_freq.to(device), attention_factor
 
     def forward(self, x, position_ids):
         # position_ids: (2, N) — row 0 = h coords, row 1 = w coords
-        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        freqs = position_ids[..., None].float() * self.inv_freq.to(
+            device=x.device, dtype=torch.float
+        )
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
 
@@ -1778,7 +1976,9 @@ class Qwen4ExpVisionPatchEmbed(nn.Module):
         self.embed_dim = config.hidden_size
 
         kernel_size = [self.temporal_patch_size, self.patch_size, self.patch_size]
-        self.proj = nn.Conv3d(self.in_channels, self.embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=True)
+        self.proj = nn.Conv3d(
+            self.in_channels, self.embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=True
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
@@ -1794,13 +1994,17 @@ class Qwen4ExpVisionPatchMerger(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size * (config.spatial_merge_size**2)
         self.use_postshuffle_norm = use_postshuffle_norm
-        self.norm = nn.LayerNorm(self.hidden_size if use_postshuffle_norm else config.hidden_size, eps=1e-6)
+        self.norm = nn.LayerNorm(
+            self.hidden_size if use_postshuffle_norm else config.hidden_size, eps=1e-6
+        )
         self.linear_fc1 = nn.Linear(self.hidden_size, self.hidden_size)
         self.act_fn = nn.GELU()
         self.linear_fc2 = nn.Linear(self.hidden_size, config.out_hidden_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.norm(x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x).view(-1, self.hidden_size)
+        x = self.norm(x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x).view(
+            -1, self.hidden_size
+        )
         x = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
         return x
 
@@ -1843,7 +2047,10 @@ class Qwen4ExpVisionAttention(nn.Module):
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
         query_states, key_states, value_states = (
-            self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+            self.qkv(hidden_states)
+            .reshape(seq_length, 3, self.num_heads, -1)
+            .permute(1, 0, 2, 3)
+            .unbind(0)
         )
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
@@ -1858,7 +2065,7 @@ class Qwen4ExpVisionAttention(nn.Module):
 
         if is_flash_attention_requested(self.config):
             # Flash Attention: Use cu_seqlens for variable length attention
-            max_seqlen = get_max_seqlen(cu_seqlens, self.config, kwargs={"max_seqlen": max_seqlen})
+            max_seqlen = get_max_seqlen(cu_seqlens, self.config, kwargs={'max_seqlen': max_seqlen})
             attn_output, _ = attention_interface(
                 self,
                 query_states,
@@ -1878,7 +2085,8 @@ class Qwen4ExpVisionAttention(nn.Module):
             # Other implementations: Process each chunk separately
             lengths = cu_seqlens[1:] - cu_seqlens[:-1]
             splits = [
-                torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)
+                torch.split(tensor, lengths.tolist(), dim=2)
+                for tensor in (query_states, key_states, value_states)
             ]
 
             attn_outputs = [
@@ -1903,7 +2111,7 @@ class Qwen4ExpVisionAttention(nn.Module):
 
 
 class Qwen4ExpVisionBlock(GradientCheckpointingLayer):
-    def __init__(self, config, attn_implementation: str = "sdpa") -> None:
+    def __init__(self, config, attn_implementation: str = 'sdpa') -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-6)
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=1e-6)
@@ -1935,12 +2143,12 @@ class Qwen4ExpVisionBlock(GradientCheckpointingLayer):
 @auto_docstring
 class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
     config: Qwen4ExpVisionConfig
-    input_modalities = ("image", "video")
+    input_modalities = ('image', 'video')
     _can_record_outputs = {
-        "hidden_states": Qwen4ExpVisionBlock,
-        "attentions": Qwen4ExpVisionAttention,
+        'hidden_states': Qwen4ExpVisionBlock,
+        'attentions': Qwen4ExpVisionAttention,
     }
-    _no_split_modules = ["Qwen4ExpVisionBlock"]
+    _no_split_modules = ['Qwen4ExpVisionBlock']
 
     def __init__(self, config: Qwen4ExpVisionConfig, *inputs, **kwargs) -> None:
         super().__init__(config, *inputs, **kwargs)
@@ -1956,7 +2164,7 @@ class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
         # How the (square) learned position grid is resampled to each image's grid.
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
         self.interpolation_align_corners = True
-        self.interpolation_mode = "bilinear"
+        self.interpolation_mode = 'bilinear'
 
         self.rotary_pos_emb = Qwen4ExpVisionRotaryEmbedding(config)
 
@@ -1972,7 +2180,9 @@ class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
-    def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs
+    ) -> torch.Tensor:
         """
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
@@ -2021,12 +2231,12 @@ class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
 
 @auto_docstring
 class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
-    base_model_prefix = "model"
+    base_model_prefix = 'model'
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
-    input_modalities = ("image", "video", "text")
+    input_modalities = ('image', 'video', 'text')
     # Qwen4ExpDecoderLayer, inherited from Qwen3_5MoeModel and renamed by prefix, does not exist
-    _no_split_modules = ["Qwen4ExpTextDecoderLayer", "Qwen4ExpVisionBlock"]
+    _no_split_modules = ['Qwen4ExpTextDecoderLayer', 'Qwen4ExpVisionBlock']
 
     def __init__(self, config: Qwen4ExpConfig):
         super().__init__(config)
@@ -2084,7 +2294,9 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         position_height = torch.arange(llm_grid_h, device=device) + start_position
         position_width = torch.arange(llm_grid_w, device=device) + start_position
 
-        T_grid, H_grid, W_grid = torch.meshgrid(position_temporal, position_height, position_width, indexing="ij")
+        T_grid, H_grid, W_grid = torch.meshgrid(
+            position_temporal, position_height, position_width, indexing='ij'
+        )
         vision_position_ids = torch.stack([T_grid, H_grid, W_grid], dim=0).reshape(3, -1)
         vision_position_ids[0] += start_position  # must be after time_interval multiply
         return vision_position_ids
@@ -2149,7 +2361,9 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                 input_token_type = input_token_type[attention_mask[batch_idx].bool()]
 
             input_type_group = []
-            for key, group in itertools.groupby(enumerate(input_token_type.tolist()), lambda x: x[1]):
+            for key, group in itertools.groupby(
+                enumerate(input_token_type.tolist()), lambda x: x[1]
+            ):
                 group = list(group)
                 start_index = group[0][0]
                 end_index = group[-1][0] + 1
@@ -2162,7 +2376,8 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                 if modality_type == 0:
                     text_len = end_idx - start_idx
                     llm_pos_ids_list.append(
-                        torch.arange(text_len, device=input_ids.device).view(1, -1).expand(3, -1) + current_pos
+                        torch.arange(text_len, device=input_ids.device).view(1, -1).expand(3, -1)
+                        + current_pos
                     )
                     current_pos += text_len
                 # image == 1, video == 2
@@ -2175,14 +2390,18 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                     current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
-                position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
+                position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(
+                    position_ids.device
+                )
             else:
                 position_ids[:, batch_idx] = llm_positions.to(position_ids.device)
             mrope_position_deltas.append(llm_positions.max() + 1 - len(current_input_ids))
-        mrope_position_deltas = torch.tensor(mrope_position_deltas, device=input_ids.device).unsqueeze(1)
+        mrope_position_deltas = torch.tensor(
+            mrope_position_deltas, device=input_ids.device
+        ).unsqueeze(1)
         return position_ids, mrope_position_deltas
 
-    @accepts_precomputed_kwargs(modality="video")
+    @accepts_precomputed_kwargs(modality='video')
     @can_return_tuple
     @auto_docstring
     def get_video_features(
@@ -2194,7 +2413,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         # Same implementation as for images
         return self.get_image_features(pixel_values_videos, video_grid_thw, **kwargs)
 
-    @accepts_precomputed_kwargs(modality="image")
+    @accepts_precomputed_kwargs(modality='image')
     @can_return_tuple
     @auto_docstring
     def get_image_features(
@@ -2223,11 +2442,15 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full(
+                    (), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device
+                )
             )
             special_image_mask = special_image_mask.all(-1)
             special_video_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full(
+                    (), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device
+                )
             )
             special_video_mask = special_video_mask.all(-1)
         else:
@@ -2239,7 +2462,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         if image_features is not None:
             torch_compilable_check(
                 n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
-                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}",
+                f'Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}',
             )
 
         n_video_tokens = special_video_mask.sum()
@@ -2247,11 +2470,11 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         if video_features is not None:
             torch_compilable_check(
                 n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
-                f"Video features and video tokens do not match, tokens: {n_video_tokens}, features: {video_features.shape[0]}",
+                f'Video features and video tokens do not match, tokens: {n_video_tokens}, features: {video_features.shape[0]}',
             )
         return special_image_mask, special_video_mask
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def compute_3d_position_ids(
         self,
         input_ids: torch.Tensor | None,
@@ -2266,11 +2489,13 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         has_multimodal = image_grid_thw is not None or video_grid_thw is not None
         if has_multimodal and mm_token_type_ids is None and input_ids is not None:
             raise ValueError(
-                "Multimodal data was passed (via `image_grid_thw` or `video_grid_thw`) but `mm_token_type_ids` is "
-                "missing. Please pass `mm_token_type_ids` to the model so that multimodal RoPE (M-RoPE) can be "
-                "computed correctly. `mm_token_type_ids` is returned by the processor alongside `input_ids`."
+                'Multimodal data was passed (via `image_grid_thw` or `video_grid_thw`) but `mm_token_type_ids` is '
+                'missing. Please pass `mm_token_type_ids` to the model so that multimodal RoPE (M-RoPE) can be '
+                'computed correctly. `mm_token_type_ids` is returned by the processor alongside `input_ids`.'
             )
-        can_compute_mrope = input_ids is not None and mm_token_type_ids is not None and has_multimodal
+        can_compute_mrope = (
+            input_ids is not None and mm_token_type_ids is not None and has_multimodal
+        )
 
         if can_compute_mrope and (self.rope_deltas is None or cache_length == 0):
             position_ids, rope_deltas = self.get_rope_index(
@@ -2290,11 +2515,17 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
                 position_ids = position_ids.masked_fill(attention_mask == 0, 0)
-                position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
+                position_ids = (
+                    position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
+                )
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)
-                position_ids = position_ids.view(1, 1, -1).expand(3, batch_size, -1).to(inputs_embeds.device)
-            delta = self.rope_deltas.repeat_interleave(batch_size // self.rope_deltas.shape[0], dim=0)
+                position_ids = (
+                    position_ids.view(1, 1, -1).expand(3, batch_size, -1).to(inputs_embeds.device)
+                )
+            delta = self.rope_deltas.repeat_interleave(
+                batch_size // self.rope_deltas.shape[0], dim=0
+            )
             position_ids = position_ids + delta.to(device=inputs_embeds.device)
         else:
             # Can't build correct 3D positions. Let the model infer it
@@ -2303,7 +2534,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         input_ids: torch.LongTensor = None,
@@ -2320,11 +2551,13 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen4ExpBaseModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+            raise ValueError('You must specify exactly one of input_ids or inputs_embeds')
 
-        if (pixel_values is not None or pixel_values_videos is not None) and mm_encoder_outputs is not None:
+        if (
+            pixel_values is not None or pixel_values_videos is not None
+        ) and mm_encoder_outputs is not None:
             raise ValueError(
-                "You cannot specify both pixel_values/pixel_values_videos and mm_encoder_outputs at the same time"
+                'You cannot specify both pixel_values/pixel_values_videos and mm_encoder_outputs at the same time'
             )
 
         if inputs_embeds is None:
@@ -2335,22 +2568,24 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         if self.config.text_config.ple_layer_ids:
             # If we do not have input_ids but have ple, we need to revert the embeddings to find back the ids
             ple_input_ids = (
-                input_ids if input_ids is not None else self.language_model.reverse_embedding(inputs_embeds)
+                input_ids
+                if input_ids is not None
+                else self.language_model.reverse_embedding(inputs_embeds)
             )
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
-        if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+        if mm_encoder_outputs.get('image') is None and pixel_values is not None:
+            mm_encoder_outputs['image'] = self.get_image_features(
                 pixel_values, image_grid_thw, return_dict=True, **kwargs
             )
 
-        if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_features(
+        if mm_encoder_outputs.get('video') is None and pixel_values_videos is not None:
+            mm_encoder_outputs['video'] = self.get_video_features(
                 pixel_values_videos, video_grid_thw, return_dict=True, **kwargs
             )
 
-        if mm_encoder_outputs.get("image") is not None:
-            image_embeds = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0).to(
+        if mm_encoder_outputs.get('image') is not None:
+            image_embeds = torch.cat(mm_encoder_outputs['image'].pooler_output, dim=0).to(
                 inputs_embeds.device, inputs_embeds.dtype
             )
             image_mask, _ = self.get_placeholder_mask(
@@ -2358,8 +2593,8 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
-        if mm_encoder_outputs.get("video") is not None:
-            video_embeds = torch.cat(mm_encoder_outputs["video"].pooler_output, dim=0).to(
+        if mm_encoder_outputs.get('video') is not None:
+            video_embeds = torch.cat(mm_encoder_outputs['video'].pooler_output, dim=0).to(
                 inputs_embeds.device, inputs_embeds.dtype
             )
             _, video_mask = self.get_placeholder_mask(
@@ -2389,7 +2624,9 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         )
 
         return Qwen4ExpBaseModelOutputWithPast(
-            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
+            **outputs,
+            image_outputs=mm_encoder_outputs.get('image'),
+            video_outputs=mm_encoder_outputs.get('video'),
         )
 
 
@@ -2399,26 +2636,28 @@ class Qwen4ExpCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     @property
     def image_hidden_states(self):
         logger.warning_once(
-            "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            '`image_hidden_states` is deprecated and will return a list of all hidden '
+            'states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features.'
         )
         return self.image_outputs.pooler_output
 
 
 @auto_docstring
 class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin):
-    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
-    _tp_plan = {"lm_head": "colwise_gather_output"}
+    _tied_weights_keys = {'lm_head.weight': 'model.language_model.embed_tokens.weight'}
+    _tp_plan = {'lm_head': 'colwise_gather_output'}
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
-    input_modalities = ("image", "video", "text")
+    input_modalities = ('image', 'video', 'text')
 
-    _fsdp_plan = {"lm_head": "keep_full_weight"}
+    _fsdp_plan = {'lm_head': 'keep_full_weight'}
 
     def __init__(self, config: Qwen4ExpConfig):
         super().__init__(config)
         self.model = Qwen4ExpModel(config)
-        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.lm_head = nn.Linear(
+            config.text_config.hidden_size, config.text_config.vocab_size, bias=False
+        )
 
         self.post_init()
 
@@ -2450,7 +2689,7 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
 
     @can_return_tuple
     @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(
         self,
         input_ids: torch.LongTensor = None,
@@ -2510,7 +2749,9 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         ```"""
 
         output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
+            output_router_logits
+            if output_router_logits is not None
+            else self.config.text_config.output_router_logits
         )
 
         outputs = self.model(
@@ -2537,7 +2778,10 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         loss = None
         if labels is not None:
             loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
+                logits=logits,
+                labels=labels,
+                vocab_size=self.config.text_config.vocab_size,
+                **kwargs,
             )
 
         aux_loss = None
@@ -2573,25 +2817,33 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         # Early exit in case we are continuing generation from past kv. The stored `rope_deltas` come from an earlier
         # call, so if the uncached tokens hold new images or videos their 3D positions have to be computed below.
         past_length = 0
-        if (cache := model_kwargs.get("cache")) is not None:
+        if (cache := model_kwargs.get('cache')) is not None:
             past_length = cache.get_seq_length()
-        mm_token_type_ids = model_kwargs.get("mm_token_type_ids")
-        has_new_vision_tokens = mm_token_type_ids is not None and bool(mm_token_type_ids[:, past_length:].any())
+        mm_token_type_ids = model_kwargs.get('mm_token_type_ids')
+        has_new_vision_tokens = mm_token_type_ids is not None and bool(
+            mm_token_type_ids[:, past_length:].any()
+        )
         if past_length != 0 and self.model.rope_deltas is not None and not has_new_vision_tokens:
             position_ids = text_positions[None, ...] + self.model.rope_deltas
             return position_ids
 
         # Otherwise compute 3d position ids for vision tokens and concat with text position ids
-        if "input_ids" in model_kwargs and model_kwargs["input_ids"].shape[1] > 0:
-            inputs_tensor = model_kwargs["input_ids"]
+        if 'input_ids' in model_kwargs and model_kwargs['input_ids'].shape[1] > 0:
+            inputs_tensor = model_kwargs['input_ids']
 
-        is_input_ids = len(inputs_tensor.shape) == 2 and inputs_tensor.dtype in [torch.int, torch.long]
+        is_input_ids = len(inputs_tensor.shape) == 2 and inputs_tensor.dtype in [
+            torch.int,
+            torch.long,
+        ]
         if (
             is_input_ids
-            and model_kwargs.get("mm_token_type_ids") is not None
-            and (model_kwargs.get("image_grid_thw") is not None or model_kwargs.get("video_grid_thw") is not None)
+            and model_kwargs.get('mm_token_type_ids') is not None
+            and (
+                model_kwargs.get('image_grid_thw') is not None
+                or model_kwargs.get('video_grid_thw') is not None
+            )
         ):
-            model_kwargs = {k: v for k, v in model_kwargs.items() if k != "input_ids"}
+            model_kwargs = {k: v for k, v in model_kwargs.items() if k != 'input_ids'}
             vision_positions, rope_deltas = self.model.get_rope_index(inputs_tensor, **model_kwargs)
             self.model.rope_deltas = rope_deltas
         else:
@@ -2608,10 +2860,10 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
 
 
 __all__ = [
-    "Qwen4ExpVisionModel",
-    "Qwen4ExpTextModel",
-    "Qwen4ExpModel",
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpPreTrainedModel",
+    'Qwen4ExpVisionModel',
+    'Qwen4ExpTextModel',
+    'Qwen4ExpModel',
+    'Qwen4ExpForCausalLM',
+    'Qwen4ExpForConditionalGeneration',
+    'Qwen4ExpPreTrainedModel',
 ]

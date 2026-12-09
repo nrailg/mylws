@@ -10,22 +10,21 @@ BLK_SZ = 128
 
 @tilelang.jit
 def _quant_kernel(dtype: str, round_scale: bool):
-    B = T.dynamic("B", torch.int32)
-    M = T.dynamic("M", torch.int32)
-    N = T.dynamic("N", torch.int32)
+    B = T.dynamic('B', torch.int32)
+    M = T.dynamic('M', torch.int32)
+    N = T.dynamic('N', torch.int32)
     MB = T.ceildiv(M, BLK_SZ)
     NB = T.ceildiv(N, BLK_SZ)
 
     @T.prim_func
     def kernel(
         x: T.Tensor((B, M, N), dtype),
-        y: T.Tensor((B, M, N), "float8_e4m3"),
-        scales: T.Tensor((B, MB, NB), "float32"),
+        y: T.Tensor((B, M, N), 'float8_e4m3'),
+        scales: T.Tensor((B, MB, NB), 'float32'),
     ):
         with T.Kernel(NB, MB, B, threads=256) as (col_i, row_i, b_i):
-
-            values = T.alloc_fragment((BLK_SZ * BLK_SZ,), "float32")
-            block_max = T.alloc_fragment((1,), "float32")
+            values = T.alloc_fragment((BLK_SZ * BLK_SZ,), 'float32')
+            block_max = T.alloc_fragment((1,), 'float32')
             for k in T.Parallel(BLK_SZ * BLK_SZ):
                 row = row_i * BLK_SZ + k // BLK_SZ
                 col = col_i * BLK_SZ + k % BLK_SZ
@@ -63,7 +62,7 @@ def my_fp8_quant(
     y = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
     scales = x.new_empty((*x.shape[:-2], MB, NB), dtype=torch.float32)
     if x.numel():
-        dtype = "bfloat16" if x.dtype == torch.bfloat16 else "float32"
+        dtype = 'bfloat16' if x.dtype == torch.bfloat16 else 'float32'
         with torch.cuda.device(x.device):
             kernel = _quant_kernel(dtype, round_scale)
             kernel(

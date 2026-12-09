@@ -35,7 +35,7 @@ class RowEmbedding(nn.Module):
         self.group = group
         self.rows_per_rank = (rows + group.size() - 1) // group.size()
         count, self.start = Shard.local_shard_size_and_offset(rows, group.size(), group.rank())
-        self.weight = nn.Parameter(torch.empty(count, dim, device="meta", dtype=dtype))
+        self.weight = nn.Parameter(torch.empty(count, dim, device='meta', dtype=dtype))
 
     @override
     def forward(self, ids: Tensor) -> Tensor:
@@ -97,20 +97,22 @@ def left_context(x: Tensor, width: int, group: dist.ProcessGroup) -> Tensor:
         return x
     ends = torch.cat(dist_nn.all_gather(x[:, -tail:].contiguous(), group=group), dim=1)
     stop = group.rank() * tail
-    return torch.cat((ends[:, max(0, stop - width):stop], x), dim=1)
+    return torch.cat((ends[:, max(0, stop - width) : stop], x), dim=1)
 
 
 class UlyssesPLE(qwen.Qwen4ExpTextPLELayer):
     group: dist.ProcessGroup
 
     @override
-    def forward(self, hidden_states: Tensor, input_ids: Tensor, cache=None, conv_mask=None) -> Tensor:
+    def forward(
+        self, hidden_states: Tensor, input_ids: Tensor, cache=None, conv_mask=None
+    ) -> Tensor:
         assert cache is None and conv_mask is None
         # 卷积最早使用的前驱位置本身还需要 n-gram 的左侧 token。
         width = self.short_conv_state_len + self.ple_embedding.context_len
         states = left_context(hidden_states, width, self.group)
         ids = left_context(input_ids, width, self.group)
-        return super().forward(states, ids, cache=None)[:, -input_ids.size(1):]
+        return super().forward(states, ids, cache=None)[:, -input_ids.size(1) :]
 
 
 class UlyssesGatedDeltaNet(qwen.Qwen4ExpTextGatedDeltaNet):
@@ -154,8 +156,12 @@ class UlyssesAttention(qwen.Qwen4ExpTextAttention):
 
     @override
     def forward(
-        self, hidden_states: Tensor, position_embeddings: tuple[Tensor, Tensor],
-        attention_mask: Tensor, cache=None, **kwargs,
+        self,
+        hidden_states: Tensor,
+        position_embeddings: tuple[Tensor, Tensor],
+        attention_mask: Tensor,
+        cache=None,
+        **kwargs,
     ) -> tuple[Tensor, None]:
         assert cache is None
         group = self.group
@@ -180,9 +186,7 @@ class UlyssesAttention(qwen.Qwen4ExpTextAttention):
         replicas = transfer_heads // k.size(1)
         local_groups = q.size(1) // transfer_heads
         k, v = qwen.repeat_kv(k, replicas), qwen.repeat_kv(v, replicas)
-        q, k, v = [
-            exchange_axis(x.transpose(1, 2), 2, 1, group).transpose(1, 2) for x in (q, k, v)
-        ]
+        q, k, v = [exchange_axis(x.transpose(1, 2), 2, 1, group).transpose(1, 2) for x in (q, k, v)]
         k, v = qwen.repeat_kv(k, local_groups), qwen.repeat_kv(v, local_groups)
         scores = q @ k.transpose(-2, -1) * self.scaling + mask
         probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)

@@ -7,7 +7,9 @@ from torch.nn.functional import silu
 from transformers.integrations.moe import _grouped_linear
 
 
-def grouped_swiglu(rows: Tensor, offsets: Tensor, gate_up_proj: Tensor, down_proj: Tensor) -> Tensor:
+def grouped_swiglu(
+    rows: Tensor, offsets: Tensor, gate_up_proj: Tensor, down_proj: Tensor
+) -> Tensor:
     """Apply each expert's two Linear projections to its consecutive rows."""
     if rows.shape[0] == 0:
         # Keep both weight gradients defined when no tokens reach this rank.
@@ -19,7 +21,9 @@ def grouped_swiglu(rows: Tensor, offsets: Tensor, gate_up_proj: Tensor, down_pro
     return _grouped_linear(activated, down_proj, offsets, bias=None, is_transposed=False)
 
 
-def eager_experts(rows: Tensor, expert_ids: Tensor, gate_up_proj: Tensor, down_proj: Tensor) -> Tensor:
+def eager_experts(
+    rows: Tensor, expert_ids: Tensor, gate_up_proj: Tensor, down_proj: Tensor
+) -> Tensor:
     sorted_ids, perm = torch.sort(expert_ids)
     counts = torch.bincount(sorted_ids, minlength=gate_up_proj.size(0))
     offsets = counts.cumsum(dim=0, dtype=torch.int32)
@@ -33,14 +37,22 @@ def prepare_deepep_experts(ids: Tensor, counts: list[int]) -> tuple[Tensor, Tens
     valid = torch.nonzero_static(flat_ids >= 0, size=sum(counts)).flatten()
     sorted_ids, perm = torch.sort(flat_ids.index_select(0, valid))
     offsets = torch.searchsorted(
-        sorted_ids, torch.arange(len(counts), device=ids.device), right=True, out_int32=True,
+        sorted_ids,
+        torch.arange(len(counts), device=ids.device),
+        right=True,
+        out_int32=True,
     )
     return valid.index_select(0, perm), offsets
 
 
 def deepep_experts(
-    rows: Tensor, layout: tuple[Tensor, Tensor], weights: Tensor, gate_up_proj: Tensor,
-    down_proj: Tensor, *, fused_slots: bool,
+    rows: Tensor,
+    layout: tuple[Tensor, Tensor],
+    weights: Tensor,
+    gate_up_proj: Tensor,
+    down_proj: Tensor,
+    *,
+    fused_slots: bool,
 ) -> Tensor:
     slots, offsets = layout
     if fused_slots:

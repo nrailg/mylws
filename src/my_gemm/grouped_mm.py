@@ -11,10 +11,11 @@ from torch.autograd.function import FunctionCtx, once_differentiable
 # TileLang grouped GEMM 示例，版权及 MIT 许可见 LICENSE.tilelang。
 # https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py
 
-@tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
+
+@tilelang.jit(pass_configs={'tl.disable_tma_lower': True, 'tl.disable_warp_specialized': True})
 def _grouped_m_kernel(a, b, offs, block_n: int, transpose_b: bool):
-    M = T.dynamic("M", T.int32)
-    E, K, N = T.const("E, K, N")
+    M = T.dynamic('M', T.int32)
+    E, K, N = T.const('E, K, N')
     BM, BN, BK = 128, block_n, 64
     a: T.Tensor((M, K), T.bfloat16)
     b: T.Tensor((E, N, K) if transpose_b else (E, K, N), T.bfloat16)
@@ -24,7 +25,7 @@ def _grouped_m_kernel(a, b, offs, block_n: int, transpose_b: bool):
     grid_x = T.ceildiv(N, BN)
     grid_y = T.ceildiv(M, BM * E)
     # 用 int64 检查 grid.y，避免上限乘上 expert 数时溢出。
-    assert T.ceildiv(T.cast(M, T.int64), BM * E) <= 65_535, "grid.y must be <= 65535"
+    assert T.ceildiv(T.cast(M, T.int64), BM * E) <= 65_535, 'grid.y must be <= 65535'
     with T.Kernel(grid_x, grid_y, E, threads=BN) as (b_x, b_y, expert):
         # 同一 expert 内，相邻 CTA 先沿 M 处理同一列的 tile，在 L2 复用权重。
         T.use_swizzle(panel_size=4)
@@ -58,10 +59,10 @@ def _grouped_m_kernel(a, b, offs, block_n: int, transpose_b: bool):
     return c
 
 
-@tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
+@tilelang.jit(pass_configs={'tl.disable_tma_lower': True, 'tl.disable_warp_specialized': True})
 def _grouped_k_kernel(a, dc, offs):
-    M = T.dynamic("M", T.int32)
-    E, K, N = T.const("E, K, N")
+    M = T.dynamic('M', T.int32)
+    E, K, N = T.const('E, K, N')
     BM, BN, BK = 128, 128, 32
     a: T.Tensor((M, K), T.bfloat16)
     dc: T.Tensor((M, N), T.bfloat16)
@@ -155,7 +156,7 @@ def my_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, *, offs: torch.Tenso
     assert mat_a.is_cuda and mat_a.device == mat_b.device == offs.device
     assert mat_a.dtype == mat_b.dtype == torch.bfloat16
     assert mat_a.ndim == 2 and mat_b.ndim == 3
-    assert mat_b.is_contiguous(), "mat_b must be contiguous"
+    assert mat_b.is_contiguous(), 'mat_b must be contiguous'
     assert offs.dtype == torch.int32 and offs.ndim == 1 and offs.is_contiguous()
     k = mat_a.size(1)
     experts, weight_k, n = mat_b.shape
