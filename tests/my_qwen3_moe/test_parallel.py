@@ -61,9 +61,50 @@ def load_model_distributed(
     return model.train()
 
 
+def backward_batch(
+    model: Qwen3MoeForCausalLM, input_ids: torch.Tensor, labels: torch.Tensor, dp_size: int
+) -> torch.Tensor:
+    """
+    参考 gcore 的 unbias SFT loss：
+    ```python
+    global_n = torch.zeros((), device=device)
+    for mb_samples in data_iter:
+        global_n += (prep_batch['labels'] != -100).sum()
+    dist.all_reduce(global_n)
+    global_n = global_n.clamp_min(1.0)
+
+    loss = loss * loss_mask.to(loss.device)
+    main_loss = torch.sum(loss) / global_n
+    main_loss = main_loss * dp_size
+    ```
+    """
+
+    # gcore 在数据准备时 shift labels，HF 在 loss 内 shift。这里按参与 CE 的位置计数。
+    global_n = labels[..., 1:].ne(-100).sum()
+    dist.all_reduce(global_n)
+    global_n.clamp_min_(1)
+
+    batch_loss = torch.zeros((), device=input_ids.device)
+    for tokens, targets in zip(input_ids, labels, strict=True):
+        # ignore_index=-100 对应二值 loss_mask，num_items_in_batch 用于 sum CE / global_n。
+        loss = model(
+            input_ids=tokens,
+            labels=targets,
+            num_items_in_batch=global_n,
+            use_cache=False,
+            output_router_logits=False,
+        ).loss
+        # FSDP2 会平均 DP 梯度。
+        (loss * dp_size).backward()
+        batch_loss += loss.detach()
+    dist.all_reduce(batch_loss)
+    return batch_loss
+
+
 def forward_backward(
     checkpoint: str,
     input_ids: torch.Tensor,
+    labels: torch.Tensor,
     fsdp_size: int,
     ep_size: int,
     reference: tuple[torch.Tensor, dict[str, torch.Tensor]] | None = None,
@@ -82,19 +123,13 @@ def forward_backward(
     else:
         assert meshes.ep is None and meshes.expert_fsdp is None
 
-    # TODO warmup
-    # TODO mbs, gbs
-    """ ./training_backend/loss/fsdp2_specific_loss.py
-    loss = loss * loss_mask.to(loss.device)
-    main_loss = torch.sum(loss) / global_n
-    main_loss = main_loss * dp_size
-    """
     model = load_model_distributed(checkpoint, input_ids.device, meshes)
-    loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
-    loss_value = loss.detach().cpu()
+    # 用一个相同 MBS 的 microbatch warmup，然后清掉它的梯度。
+    backward_batch(model, input_ids[:1], labels[:1], meshes.dp_size)
+    model.zero_grad(set_to_none=True)
+    loss_value = backward_batch(model, input_ids, labels, meshes.dp_size).cpu()
     if reference is not None:
         torch.testing.assert_close(loss_value, reference[0], atol=1e-6, rtol=1e-6)
-    loss.backward()
 
     gradients = {}
     replicate = (Replicate(),) if fsdp_size < world_size else ()
@@ -129,25 +164,38 @@ def forward_backward(
     return loss_value, gradients
 
 
-def compare_parallelism(checkpoint: str, seq_len: int, device: torch.device) -> None:
+def compare_parallelism(
+    checkpoint: str, seq_len: int, mbs: int, gbs: int, device: torch.device
+) -> None:
     """固定 checkpoint 和每个 rank 的输入，对照 FSDP2 验证 HSDP+EP。"""
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
-    input_ids = make_input_ids(tokenizer, seq_len).roll(rank, dims=-1)
-    input_ids[0, 0] = rank
-    input_ids = input_ids.to(device)
 
-    reference = forward_backward(checkpoint, input_ids, world_size, 1)
+    # fake data
+    sample_ids = torch.arange(rank, gbs, world_size)
+    sequence = make_input_ids(tokenizer, seq_len)
+    input_ids = torch.cat([sequence.roll(sample_id, dims=-1) for sample_id in sample_ids.tolist()])
+    input_ids[:, 0] = sample_ids % tokenizer.vocab_size
+    labels = input_ids.clone()
+    # 让各 rank 和 microbatch 的有效 token 数有差异。
+    labels[sample_ids % 3 == 0, -1] = -100
+    input_ids = input_ids.view(-1, mbs, seq_len).to(device)
+    labels = labels.view_as(input_ids).to(device)
+
+    # ref
+    reference = forward_backward(checkpoint, input_ids, labels, world_size, 1)
+
+    # target
     for setup, fsdp_size, ep_size in (('HSDP+EP', world_size // 2, 2),):
         # FSDP2 的 hooks 持有循环引用，加载下一套布局前回收上一套模型。
-
-        # fixme: cuda sync -> gc -> cuda sync
+        torch.cuda.synchronize(device)
         gc.collect()
+        torch.cuda.synchronize(device)
 
-        forward_backward(checkpoint, input_ids, fsdp_size, ep_size, reference)
+        forward_backward(checkpoint, input_ids, labels, fsdp_size, ep_size, reference)
         if rank == 0:
-            print(f'{setup} matches FSDP2 loss and gradients', flush=True)
+            print(f'{setup} matches FSDP2 loss and gradients (MBS={mbs}, GBS={gbs})', flush=True)
 
 
 def main() -> None:
@@ -155,14 +203,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', required=True, help='Local Qwen3-30B-A3B checkpoint')
     parser.add_argument('--seq-len', type=int, default=32)
+    parser.add_argument('--mbs', type=int, default=1, help='Sequences per rank per microbatch')
+    parser.add_argument(
+        '--gbs', type=int, help='Sequences per global batch (default: two microbatches per rank)'
+    )
     args = parser.parse_args()
     assert args.seq_len >= 2, 'seq_len must be at least 2'
+    assert args.mbs > 0, 'mbs must be positive'
 
     device = torch.device('cuda', int(os.environ['LOCAL_RANK']))
     torch.cuda.set_device(device)
     dist.init_process_group('nccl', device_id=device)
-    assert dist.get_world_size() in (8, 16, 32), 'Expected 8, 16, or 32 ranks'
-    compare_parallelism(args.checkpoint, args.seq_len, device)
+    world_size = dist.get_world_size()
+    assert world_size in (8, 16, 32), 'Expected 8, 16, or 32 ranks'
+    global_microbatch = args.mbs * world_size
+    gbs = 2 * global_microbatch if args.gbs is None else args.gbs
+    assert gbs > 0 and gbs % global_microbatch == 0, (
+        'gbs must be a positive multiple of mbs * dp_size'
+    )
+    compare_parallelism(args.checkpoint, args.seq_len, args.mbs, gbs, device)
     dist.destroy_process_group()
 
 

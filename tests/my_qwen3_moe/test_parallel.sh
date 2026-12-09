@@ -3,6 +3,7 @@ set -euo pipefail
 
 test_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 checkpoint="$(cd -- "${1:?Pass a local Qwen3-30B-A3B checkpoint}" && pwd)"
+shift
 hostfile="$(mktemp)"
 trap 'rm -f "$hostfile"' EXIT
 awk 'NF && $1 !~ /^#/ { print $1 " slots=1"; if (++nodes == 2) exit }' /etc/mpi/hostfile > "$hostfile"
@@ -25,5 +26,5 @@ mpirun --allow-run-as-root -np 2 --bind-to none --map-by slot --hostfile "$hostf
     bash -c '
         exec torchrun --nnodes="$OMPI_COMM_WORLD_SIZE" --nproc-per-node=8 \
             --node-rank="$OMPI_COMM_WORLD_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
-            "$test_dir/test_parallel.py" --checkpoint "$checkpoint" --seq-len "$SEQ_LEN"
-    '
+            "$test_dir/test_parallel.py" --checkpoint "$checkpoint" --seq-len "$SEQ_LEN" "$@"
+    ' bash "$@"
