@@ -62,7 +62,7 @@ def attention_forward(
     return attn_output, attn_weights
 
 
-def patch_attention(model: Qwen3MoeForCausalLM) -> None:
+def patch_model(model: Qwen3MoeForCausalLM) -> None:
     for layer in model.model.layers:
         attention = layer.self_attn
         attention.forward = MethodType(attention_forward, attention)

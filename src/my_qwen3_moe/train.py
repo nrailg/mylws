@@ -6,12 +6,55 @@ import time
 
 import torch
 import torch.distributed as dist
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-from transformers import AutoTokenizer, Qwen3MoeForCausalLM
+from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from .data import make_input_ids
-from .model import patch_attention
+from .model import patch_model
+
+
+def load_model_distributed(checkpoint: str, device: torch.device) -> Qwen3MoeForCausalLM:
+    model_kwargs = {
+        'dtype': torch.float32,
+        'attn_implementation': 'flash_attention_2',
+        'experts_implementation': 'grouped_mm',
+    }
+    is_loader = dist.get_rank() == 0
+    if is_loader:
+        model = Qwen3MoeForCausalLM.from_pretrained(
+            checkpoint,
+            local_files_only=True,
+            **model_kwargs,
+        )
+        full_state = model.state_dict()
+    else:
+        config = Qwen3MoeConfig.from_pretrained(checkpoint, local_files_only=True)
+        with torch.device('meta'):
+            model = AutoModelForCausalLM.from_config(config, **model_kwargs)
+        full_state = {}
+
+    patch_model(model)
+    dp_mesh = init_device_mesh('cuda', (dist.get_world_size(),), mesh_dim_names=('dp',))
+    precision = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    for layer in model.model.layers:
+        fully_shard(layer, mesh=dp_mesh, mp_policy=precision)
+    fully_shard(model, mesh=dp_mesh, mp_policy=precision)
+
+    if not is_loader:
+        model.to_empty(device=device)
+    set_model_state_dict(
+        model,
+        full_state,
+        options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True),
+    )
+    # to_empty also clears the non-persistent RoPE buffers.
+    for buffer in model.buffers():
+        dist.broadcast(buffer, src=0)
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+    return model.train()
 
 
 def train(args: argparse.Namespace, device: torch.device) -> None:
@@ -21,20 +64,7 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
 
     if rank == 0:
         print(f'Loading {args.checkpoint} on {dist.get_world_size()} ranks', flush=True)
-    model = Qwen3MoeForCausalLM.from_pretrained(
-        args.checkpoint,
-        dtype=torch.bfloat16,
-        attn_implementation='flash_attention_2',
-        experts_implementation='grouped_mm',
-        local_files_only=True,
-    )
-    patch_attention(model)
-    precision = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    for i, layer in enumerate(model.model.layers):
-        layer = checkpoint_wrapper(layer.float())
-        model.model.layers[i] = fully_shard(layer, mp_policy=precision, reshard_after_forward=True)
-    fully_shard(model.float(), mp_policy=precision)
-    model.train()
+    model = load_model_distributed(args.checkpoint, device)
     optimizer = torch.optim.SGD(model.parameters(), lr=args.lr, foreach=False)
 
     torch.cuda.reset_peak_memory_stats(device)
@@ -44,8 +74,7 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
         loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
         mean_loss = loss.detach().clone()
         dist.all_reduce(mean_loss, op=dist.ReduceOp.AVG)
-        if not mean_loss.isfinite().item():
-            raise FloatingPointError(f'Non-finite loss at step {step}: {mean_loss.item()}')
+        torch._assert_async(mean_loss.isfinite(), f'Non-finite loss at step {step}')
 
         loss.backward()
         optimizer.step()
