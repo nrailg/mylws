@@ -7,50 +7,55 @@ import time
 import torch
 import torch.distributed as dist
 from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import MixedPrecisionPolicy
 from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
-from .data import make_input_ids
-from .model import patch_model
+from .cp import patch_model
+from .fake_data import make_input_ids
+from .para import ParaMeshes, make_meshes, shard_model
 
 
-def load_model_distributed(checkpoint: str, device: torch.device) -> Qwen3MoeForCausalLM:
+def load_model_distributed(
+    checkpoint: str,
+    device: torch.device,
+    meshes: ParaMeshes,
+    *,
+    precision: MixedPrecisionPolicy | None = None,
+    attn_implementation: str = 'flash_attention_2',
+) -> Qwen3MoeForCausalLM:
     model_kwargs = {
         'dtype': torch.float32,
-        'attn_implementation': 'flash_attention_2',
+        'attn_implementation': attn_implementation,
         'experts_implementation': 'grouped_mm',
     }
     is_loader = dist.get_rank() == 0
+    full_state, buffers = {}, {}
     if is_loader:
-        model = Qwen3MoeForCausalLM.from_pretrained(
-            checkpoint,
-            local_files_only=True,
-            **model_kwargs,
+        cpu_model = Qwen3MoeForCausalLM.from_pretrained(
+            checkpoint, local_files_only=True, **model_kwargs
         )
-        full_state = model.state_dict()
-    else:
-        config = Qwen3MoeConfig.from_pretrained(checkpoint, local_files_only=True)
-        with torch.device('meta'):
-            model = AutoModelForCausalLM.from_config(config, **model_kwargs)
-        full_state = {}
+        full_state = cpu_model.state_dict()
+        buffers = dict(cpu_model.named_buffers())
+        del cpu_model
 
+    config = Qwen3MoeConfig.from_pretrained(checkpoint, local_files_only=True)
+    with torch.device('meta'):
+        model = AutoModelForCausalLM.from_config(config, **model_kwargs)
     patch_model(model)
-    dp_mesh = init_device_mesh('cuda', (dist.get_world_size(),), mesh_dim_names=('dp',))
-    precision = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    for layer in model.model.layers:
-        fully_shard(layer, mesh=dp_mesh, mp_policy=precision)
-    fully_shard(model, mesh=dp_mesh, mp_policy=precision)
-
-    if not is_loader:
-        model.to_empty(device=device)
+    precision = precision or MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+    )
+    shard_model(model, meshes, precision)
+    model.to_empty(device=device)
     set_model_state_dict(
         model,
         full_state,
         options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True),
     )
-    # to_empty also clears the non-persistent RoPE buffers.
-    for buffer in model.buffers():
+    # The non-persistent RoPE buffers are absent from the checkpoint.
+    for name, buffer in model.named_buffers():
+        if is_loader:
+            buffer.copy_(buffers[name])
         dist.broadcast(buffer, src=0)
 
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
@@ -64,7 +69,8 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
 
     if rank == 0:
         print(f'Loading {args.checkpoint} on {dist.get_world_size()} ranks', flush=True)
-    model = load_model_distributed(args.checkpoint, device)
+    meshes = make_meshes(args.fsdp_size, args.ep_size)
+    model = load_model_distributed(args.checkpoint, device, meshes)
     optimizer = torch.optim.SGD(model.parameters(), lr=args.lr, foreach=False)
 
     torch.cuda.reset_peak_memory_stats(device)
@@ -76,8 +82,10 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
         dist.all_reduce(mean_loss, op=dist.ReduceOp.AVG)
         torch._assert_async(mean_loss.isfinite(), f'Non-finite loss at step {step}')
 
+        # TODO mbs, gbs, GA
         loss.backward()
         optimizer.step()
+
         peak_gib = torch.tensor(torch.cuda.max_memory_allocated(device) / 2**30, device=device)
         dist.all_reduce(peak_gib, op=dist.ReduceOp.MAX)
         if rank == 0:
@@ -94,6 +102,10 @@ def main() -> None:
     parser.add_argument('--seq-len', type=int, default=32_768)
     parser.add_argument('--steps', type=int, default=1)
     parser.add_argument('--lr', type=float, default=0.01)
+    parser.add_argument(
+        '--fsdp-size', type=int, help='Dense FSDP shard group size (default: world size)'
+    )
+    parser.add_argument('--ep-size', type=int, default=1, help='Expert parallel degree')
     args = parser.parse_args()
     if args.seq_len < 2 or args.steps < 1:
         parser.error('--seq-len must be at least 2 and --steps must be positive')
