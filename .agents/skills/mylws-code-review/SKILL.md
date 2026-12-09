@@ -40,6 +40,7 @@ Keep code simple and easy to read. mylws contains reusable lightweight implement
 
 ### Naming, types, and imports
 
+- For TileLang kernels, follow the [TileLang naming conventions](style.md).
 - Import dependencies at the top of the module. Imports under `TYPE_CHECKING` are allowed. Avoid function-local lazy imports and `try/except ImportError` that defers dependency errors.
 - Add type hints to function signatures. Use the `@override` supported by the project's Python version for overridden methods.
 - Follow the project's existing formatting configuration. With no configuration, aim for a 100-character line width. Verify whether a ruff configuration exists before relying on one. Preserve the minimum Python version declared for the implementation or example.
