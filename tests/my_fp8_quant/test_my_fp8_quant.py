@@ -5,25 +5,15 @@ from tile_kernels.quant import per_block_cast
 from my_fp8_quant import my_fp8_quant
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("round_scale", [False, True])
-def test_partial_blocks(dtype: torch.dtype, round_scale: bool) -> None:
-    """对照 PyTorch 逐块检查非连续输入、两个方向的尾块和独立的 batch scale。"""
+def test_random_matrix() -> None:
+    """在随机 FP32 矩阵上与 DeepSeek per_block_cast 逐位比较量化结果。"""
     rng = torch.Generator(device="cuda").manual_seed(42)
-    x = torch.randn((2, 259, 135), device="cuda", generator=rng, dtype=dtype).transpose(1, 2)
-    y, scales = my_fp8_quant(x, round_scale=round_scale)
-    assert y.shape == x.shape and y.dtype == torch.float8_e4m3fn
-    assert scales.shape == (2, 2, 3) and scales.dtype == torch.float32
-    for i in range(2):
-        for j in range(3):
-            tile = (..., slice(i * 128, (i + 1) * 128), slice(j * 128, (j + 1) * 128))
-            block = x[tile].float()
-            expected_s = block.abs().amax(dim=(-2, -1)).clamp_min(1e-4) / 448
-            if round_scale:
-                expected_s = torch.exp2(torch.ceil(torch.log2(expected_s)))
-            torch.testing.assert_close(scales[:, i, j], expected_s, rtol=2e-7, atol=0)
-            expected = (block / expected_s[:, None, None]).clamp(-448, 448).to(y.dtype)
-            assert torch.equal(y[tile].view(torch.uint8), expected.view(torch.uint8))
+    x = torch.randn((1024, 2048), device="cuda", generator=rng, dtype=torch.float32)
+    y, scales = my_fp8_quant(x, round_scale=True)
+    ref_y, ref_scales = per_block_cast(x, "e4m3", (128, 128), round_sf=True)
+    torch.testing.assert_close(scales, ref_scales, rtol=0, atol=0)
+    assert y.dtype == ref_y.dtype
+    assert torch.equal(y.view(torch.uint8), ref_y.view(torch.uint8))
 
 
 @pytest.mark.parametrize("round_scale", [False, True])

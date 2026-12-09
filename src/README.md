@@ -108,12 +108,14 @@ PYTHONPATH=src python -m pytest -v tests/myfa
 依赖 PyTorch、TileLang 和 CUDA GPU。测试额外使用 pytest 和 DeepSeek TileKernels，在仓库根目录运行：
 
 ```bash
-PYTHONPATH=src python -m pytest -q tests/my_fp8_quant/test_my_fp8_quant.py
+PYTHONPATH=src python -m pytest -q tests/my_fp8_quant
 ```
 
-2026-11-18 在单张 H20 上通过 10 项测试。PyTorch reference 覆盖 batch、非连续输入和边界块，DeepSeek TileKernels 的 `per_block_cast` 用于核对 FP8 编码和两种 scale 模式。验证环境为 PyTorch 2.11.0+cu128、TileLang 0.1.9 和 TileKernels `a9dcaf0`。
+随机 FP32 矩阵和 BF16 单点峰值用例直接对照 DeepSeek TileKernels 的 `per_block_cast`，比较 FP8 编码和 scale。`test_tile_kernels_cast.py` 演示按 128×128 block 或按行进行 FP8 quantization 和 cast back。
 
-GPU 测试日志位于 `$MY_DFS/work/mylws/outputs/my_fp8_quant/20261118/pytest-block128.log`。
+2026-12-09 在单张 RTX PRO 5000 Blackwell 上分别通过 7 项量化测试和 2 项 TileKernels 冒烟测试。验证环境为 `/opt/venvs/qwen-image-sglang-0523`、PyTorch 2.14.1+cu130、TileLang 0.1.12，并通过 `PYTHONPATH` 加载 TileKernels `a9dcaf0` 源码。
+
+量化测试日志位于 `$MY_DFS/work/mylws/outputs/my_fp8_quant/20261209-random-matrix.yWwGyr/pytest.log`。
 
 ## my_chunked_ep
 
