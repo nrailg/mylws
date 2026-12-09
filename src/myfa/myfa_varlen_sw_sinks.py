@@ -1,7 +1,6 @@
 # pyright: reportInvalidTypeForm=false
 
 import math
-from functools import lru_cache
 
 import tilelang as tl
 import tilelang.language as T
@@ -490,27 +489,6 @@ def _round_up(x, m):
     return ((x + m - 1) // m) * m
 
 
-@lru_cache(maxsize=None)
-def _get_varlen_fwd_kernel(*args, **kwargs):
-    return myfa_varlen_sw_sinks_fwd.compile(*args, **kwargs)
-
-
-# TODO(astrachang): 看下为什么tilelang自带的cache比这个lru cache慢的
-@lru_cache(maxsize=None)
-def _get_varlen_bwd_pre_kernel(*args, **kwargs):
-    return myfa_varlen_sw_sinks_bwd_pre.compile(*args, **kwargs)
-
-
-@lru_cache(maxsize=None)
-def _get_varlen_bwd_kernel(*args, **kwargs):
-    return myfa_varlen_sw_sinks_bwd.compile(*args, **kwargs)
-
-
-@lru_cache(maxsize=None)
-def _get_varlen_dsink_kernel(*args, **kwargs):
-    return myfa_varlen_sw_sinks_bwd_dsink.compile(*args, **kwargs)
-
-
 def myfa_varlen_sw_sinks_forward(
     q,
     k,
@@ -536,7 +514,8 @@ def myfa_varlen_sw_sinks_forward(
     if window_size is not None:
         block_k = min(block_k, window_size)
     dt = q.dtype
-    fwd_kernel = _get_varlen_fwd_kernel(
+    # 通过 lazy JIT 的进程内 cache 复用已编译的 kernel。
+    fwd_kernel = myfa_varlen_sw_sinks_fwd(
         HQ=hq,
         HK=hk,
         D=d,
@@ -585,14 +564,14 @@ def myfa_varlen_sw_sinks_backward(
     dt = q.dtype
 
     block_q_fwd, _, _, _ = _get_fwd_block_config(d)
-    bwd_pre_kernel = _get_varlen_bwd_pre_kernel(HQ=hq, D=d, BLOCK_Q=block_q_fwd, dtype=dt)
+    bwd_pre_kernel = myfa_varlen_sw_sinks_bwd_pre(HQ=hq, D=d, BLOCK_Q=block_q_fwd, dtype=dt)
     delta = torch.zeros_like(lse)
     bwd_pre_kernel(output, doutput, cu_seqlens_q, max_seqlen, delta)
 
     block_q, block_k, num_stages, threads = _get_bwd_block_config(d)
     if window_size is not None:
         block_k = min(block_k, window_size)
-    bwd_kernel = _get_varlen_bwd_kernel(
+    bwd_kernel = myfa_varlen_sw_sinks_bwd(
         HQ=hq,
         HK=hk,
         D=d,
@@ -636,7 +615,7 @@ def myfa_varlen_sw_sinks_backward(
 
     d_sinks = None
     if has_sinks:
-        dsink_kernel = _get_varlen_dsink_kernel(HQ=hq, dtype=dt)
+        dsink_kernel = myfa_varlen_sw_sinks_bwd_dsink(HQ=hq, dtype=dt)
         d_sinks = dsink_kernel(sinks, delta, lse, cu_seqlens_q, max_seqlen).sum(0).sum(1)
 
     return d_q, d_k, d_v, d_sinks
