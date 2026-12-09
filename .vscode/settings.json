@@ -3,11 +3,15 @@
     "**/.codex": true,
     "**/.vscode": true,
     "**/mylws.code-workspace": true,
-    "**/__pycache__": true
+    "**/__pycache__": true,
+    "**/.pytest_cache": true,
+    "**/.ruff_cache": true,
+    "**/.venv": true,
+    "**/outputs": true
   },
-"[python]": {
-	"editor.defaultFormatter": "charliermarsh.ruff",
-},
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff"
+  },
   "[cpp]": {
     "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
     "editor.insertSpaces": true,
