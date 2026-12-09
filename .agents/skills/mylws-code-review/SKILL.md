@@ -1,152 +1,149 @@
 ---
 name: mylws-code-review
 description: >-
-  Review mylws commits, branch diffs, or local changes for Style and Coding (Design),
-  including readability, design, behavioral correctness, and project rules. Also
-  serves as the development standard. Reviews are read-only by default, with
-  lighter checks for learning examples.
+  针对 mylws 的 commit、分支 diff 或本地改动进行 Style 与 Coding (Design) 评审，
+  涵盖可读性、设计、行为正确性与项目规范，同时作为开发标准。默认只读评审，
+  对学习示例采用轻量级检查。
 ---
 
 # mylws code review
 
-These rules apply to development and review. Before development, read Style and Coding (Design) and apply the relevant rules during implementation and self-review. Use [mylws-develop](../mylws-develop/SKILL.md) to decide when to start an independent review. For user-requested reviews, pre-commit reviews, or the Code Review stage of development, use the [review process](#review-process) to confirm scope, check both categories, and merge duplicate findings. If the user specifies a single category, check only that category. The skill itself starts no agents or review loops.
+以下规则同时适用于开发与评审。开发前先阅读「Style」和「Coding (Design)」，并在实现与自审时落实相关要求。使用 [mylws-develop](../mylws-develop/SKILL.md) 判断何时发起独立评审。对于用户发起的评审、提交前评审，或开发流程中的 Code Review 阶段，按[评审流程](#评审流程)确认范围、同时检查两类问题并合并重复项；若用户仅指定了某一类，则只检查该类。本 skill 本身不启动 agent 或评审循环。
 
-Review `src/`, `examples/`, `tests/`, and related documentation within the requested scope. Understand the implementation requirements or the example's learning goal, interfaces, and call paths before assessing correctness, design, and style.
+评审请求范围内的 `src/`、`examples/`、`tests/` 及相关文档。在评估正确性、设计与风格之前，先理解实现需求或示例的学习目标、接口与调用路径。
 
-## Lightweight review for examples/
+## `examples/` 轻量级评审
 
-Review `examples/` for simplicity, readability, and a clear demonstration of the intended concept. These conventions take precedence over the stricter Style and Coding (Design) rules below. Apply the full rules to implementations under `src/`, including `src/myfa`. For mixed changes, apply the rules for each path.
+对 `examples/` 重点评审简洁性、可读性，以及是否清晰演示了目标概念。本节约定优先于下方更严格的 Style 与 Coding (Design) 规则。对 `src/`（包括 `src/myfa`）下的实现执行完整规则；混合改动按各自路径分别适用对应规则。
 
-- Focus on material issues affecting comprehension, demonstration correctness, execution, or information protection. Skip the full code quality checklist.
-- Allow straight-line code, fixed parameters, modest duplication, and explanatory comments that aid understanding. Split functions, extract shared modules, add abstractions, or generalize interfaces only when the example needs it.
-- Treat type hints, `@override`, docstring templates, line width, and uniform formatting as optional. Report import placement, naming, or comment format only when it materially affects comprehension or behavior.
-- Verify the example's stated purpose. When existing run checks, output, or assertions are sufficient, skip separate unit tests, exhaustive edge cases, and support for environments outside the stated scope.
-- Explain what is hard to understand, which concept is demonstrated incorrectly, or how execution would fail. Suggest the smallest fix. Omit style advice with no practical impact.
+- 聚焦影响理解、演示正确性、执行结果或信息保护的实质问题，跳过完整代码质量清单。
+- 允许直白顺序代码、固定参数、适度重复，以及有助于理解的解释性注释。仅在示例确实需要时才拆分函数、提取公共模块、增加抽象或泛化接口。
+- 将 type hints、`@override`、docstring 模板、行宽与统一格式化视为可选项。仅当 import 位置、命名或注释格式实质影响理解或行为时才提出。
+- 验证示例声称的目标即可。若现有运行检查、输出或断言已足够，无需额外补写单元测试、穷举边界条件或兼容超出既定范围的环境。
+- 说明哪里难以理解、哪个概念演示有误或为何会执行失败，并给出最小修复方案；忽略无实际影响的风格建议。
 
-## Primary principle
+## 首要原则
 
-Keep code simple and easy to read. mylws contains reusable lightweight implementations under `src/` and standalone learning examples under `examples/`. A reader should be able to follow the core logic, data flow, and necessary constraints. Prefer clarity over a lower line count. These rules take precedence over the skill's other style guidance.
+保持代码简洁易读。mylws 包含 `src/` 下可复用的轻量实现，以及 `examples/` 下独立的学习示例。读者应能直接看清核心逻辑、数据流与必要约束；清晰度优先于减少行数。本节规则优先于本 skill 的其他风格指引。
 
-- Keep only the logic required by the implementation or demonstration and the `assert` statements needed to reject invalid cases. Every branch, parameter, helper, and abstraction must serve a concrete need in the current task.
-- Express checks directly with `assert` when one assertion suffices. Avoid `if ...: raise ...` blocks, custom exceptions, and layers of exception wrapping for these checks.
-- Let original exceptions from third-party calls propagate. Add `try/except`, retries, fallback, version compatibility branches, or automatic environment detection only when an explicit recovery requirement calls for them.
-- Prefer straight-line code and direct calls. Keep simple examples focused on their demonstration and avoid scaffolding for future extensions. Use constants for clear, fixed example parameters.
-- Keep necessary assertions for inputs, resources, shape, dtype, devices, and results. Release resources where required.
-- For GPU examples, assume GPUs are available in the runtime and test environment. Use CUDA and an explicit GPU count. Check necessary resource constraints with `assert` and let failures surface. Omit CPU fallback, device selection based on `torch.cuda.is_available()`, skip branches, and compatibility logic for a GPU-free Mac. Add a CPU path only when the user explicitly requests one.
-- Use clear names and order code by execution and data flow. Keep useful intermediate variables and expand complex expressions or split assertions for readability. Avoid obscure abbreviations, nested comprehensions, and complicated one-liners.
-- In review, look for unused code and check whether a reader can follow the implementation directly. Keep clear lines that improve readability. Avoid using extra abstractions or comments to compensate for confusing code.
+- 只保留实现或演示所需的逻辑，以及用于拒绝非法情况的 `assert` 语句。每个分支、参数、helper 与抽象都必须服务于当前任务的具体需求。
+- 一条断言就能表达的检查直接使用 `assert`，避免为此写 `if ...: raise ...` 块、自定义异常或多层异常包装。
+- 让第三方调用的原始异常直接向上传播。仅在存在明确恢复需求时，才增加 `try/except`、重试、fallback、版本兼容分支或自动环境探测。
+- 优先使用直白顺序代码与直接调用。简单示例聚焦演示本身，不为未来扩展预留脚手架；清晰固定的示例参数直接使用常量。
+- 保留对输入、资源、shape、dtype、device 与结果的必要断言，并在需要时释放资源。
+- 对于 GPU 示例，默认运行和测试环境具备 GPU，直接使用 CUDA 和显式 GPU 数量；用 `assert` 检查必要资源约束并让失败直接暴露。省略 CPU fallback、基于 `torch.cuda.is_available()` 的设备选择、skip 分支以及针对无 GPU Mac 的兼容逻辑；仅在用户明确要求时才增加 CPU 路径。
+- 使用清晰命名并按执行流与数据流组织代码。保留有助于理解的中间变量，为可读性展开复杂表达式或拆分断言；避免晦涩缩写、嵌套推导式与复杂单行表达式。
+- 评审时关注未使用的代码，并检查读者能否直接跟上实现逻辑。保留提升可读性的清晰代码行，避免用额外抽象或注释去掩盖混乱的代码。
 
 ## Style
 
-### Naming, types, and imports
+### 命名、类型与 import
 
-- Follow the [style conventions](style.md) for Python style and TileLang kernel naming.
-- Import dependencies at the top of the module. Imports under `TYPE_CHECKING` are allowed. Avoid function-local lazy imports and `try/except ImportError` that defers dependency errors.
-- Add type hints to function signatures. Use the `@override` supported by the project's Python version for overridden methods.
-- Follow the project's existing formatting configuration. With no configuration, aim for a 100-character line width. Verify whether a ruff configuration exists before relying on one. Preserve the minimum Python version declared for the implementation or example.
-- Write comments and documentation that explain purpose and behavior in Chinese. Keep code terms such as `staging buffer` and `metadata`, and identifiers, in their original form.
+- 遵循 [style.md](style.md) 中的 Python 风格与 TileLang kernel 命名规范。
+- 依赖统一在模块顶部 import，允许 `TYPE_CHECKING` 块内的 import；避免函数内延迟 import，以及用 `try/except ImportError` 推迟暴露依赖缺失。
+- 为函数签名添加 type hints；重写方法使用项目 Python 版本支持的 `@override`。
+- 遵循项目现有的格式化配置；若无配置，以 100 字符行宽为目标。依赖 `ruff` 配置前先核实其是否存在。保持实现或示例声明的最低 Python 版本要求。
+- 用中文编写解释用途与行为的注释和文档；`staging buffer`、`metadata` 等代码术语以及各类标识符保持英文原文不翻译。
 
-### Comments and docstrings
+### 注释与 docstring
 
-- Add a concise Chinese docstring to every public function, class, and method. State its purpose and behavior; document parameters, returns, or constraints only when they are not clear from the signature.
-- When an internal function body exceeds 3 LoC, include at least one brief, single-line Chinese comment that states its main intent or constraint.
-- When a function body exceeds 5 LoC, separate logical blocks with blank lines. Add very brief Chinese comments only when a block's purpose or constraint is not obvious from the code.
-- Use comments for non-obvious intent, workarounds, reference lifetimes, shape, units, layout, or other constraints the code cannot express directly.
-- Put background, full workflows, and run instructions in the relevant implementation or example README. Omit line-by-line paraphrases, commented-out old code, and debugging history.
-- Internal helpers and one-line wrappers need no docstring. Avoid applying the full NumPy docstring template to simple APIs.
-- Aim for one line per comment within a function. Omit comments that repeat names or obvious steps.
-- Flag meaningless comments or docstrings, unjustified interface probing, lazy imports, silent error recovery, and unrelated changes. Fix these issues in your own changes during self-review.
+- 为每个公开函数、类与方法添加简洁的中文 docstring，说明用途与行为；仅当参数、返回值或约束无法从签名直接看出时才补充说明。
+- 内部函数体超过 3 LoC 时，至少包含一条简短的单行中文注释，说明其主要意图或约束。
+- 函数体超过 5 LoC 时，用空行分隔逻辑块；仅当某块代码的用途或约束不够直观时，才补充极简中文注释。
+- 用注释说明代码本身无法直接表达的内容：非直观意图、workaround、引用生命周期、shape、单位、layout 或其他约束。
+- 背景、完整流程与运行说明放到对应实现或示例的 README 中；不要写逐行复述代码的注释、保留注释掉的旧代码或调试历史。
+- 内部 helper 与单行 wrapper 无需 docstring；不要把完整的 NumPy docstring 模板套用到简单 API 上。
+- 函数内注释尽量一行写完；省略重复变量名或显而易见步骤的注释。
+- 指出无意义的注释或 docstring、无根据的接口探测、延迟 import、静默错误恢复与无关改动；自审时直接在自己的改动中修正这些问题。
 
-### Documentation and progress records
+### 文档与进度记录
 
-Keep Markdown brief. Include only what readers need to run the work, understand it, or assess the result. Progress records keep the latest status, commands, results, and relevant limitations. Put details in logs and let Git retain history. Omit work diaries, repeated summaries, and empty template fields. Maintain each piece of information in one place and link to it elsewhere. See [mylws-test](../mylws-test/SKILL.md) for test records.
+Markdown 保持简短，只写读者运行、理解或评估结果所需的内容。进度记录保留最新状态、命令、结果与相关限制；细节放日志，历史交给 Git 保留。省略工作流水账、重复总结与空白模板字段。每份信息只在一处维护，其他地方用链接引用。测试记录规范见 [mylws-test](../mylws-test/SKILL.md)。
 
-### Review judgment
+### 评审判断
 
-- Distinguish readability issues from behavioral defects. Mark pure style suggestions as Minor.
-- Treat `getattr`, `.get()`, and `try/except` as cues for inspection. Evaluate their use against the interface contract.
-- Keep intermediate variables and expanded steps that improve readability. Avoid mechanically shortening code or imposing uniformity on historical style.
+- 区分可读性问题与行为缺陷，纯风格建议标为 Minor。
+- 将 `getattr`、`.get()` 与 `try/except` 视为检查线索，结合接口契约评估其合理性。
+- 保留提升可读性的中间变量与展开步骤，避免机械缩短代码或对历史代码强加统一风格。
 
 ## Coding (Design)
 
-### Design and behavior
+### 设计与行为
 
-- **Requirements and scope.** Check whether the implementation meets the feature, learning, or verification goal. Limit changes to the task. Avoid incidental renames, signature changes, whole-file formatting, and logic reordering. When adapting upstream work, preserve the structure relevant to the implementation or learning goal.
-- **Responsibilities and abstractions.** Check whether the entry point leads the reader through the core computation, data flow, and resource use. Split code for actual reuse or interface boundaries. Omit frameworks, general-purpose helpers, and inheritance layers for hypothetical extensions.
-- **Interfaces and state.** Check inputs, outputs, side effects, and resource ownership. Trace interface changes through callers, examples, and tests. Check cleanup, asynchronous completion, and error paths against the contract. Verify that resources are released after their final use.
-- **Correctness and edge cases.** Check constraints relevant to the change, including empty input, length and index boundaries, shape, dtype, device, layout, stride, masks, numerical tolerance, and affected gradient paths. For GPU kernels, also check thread-to-data mapping, out-of-bounds access, synchronization, and data races.
-- **Communication and concurrency.** For Ray, NIXL, MPI, or asynchronous GPU operations, trace process and node placement, buffer lifetimes, execution order, and completion conditions. Verify when data is actually safe to use after an API returns successfully.
-- **Verification and performance.** Test observable behavior using an independent reference or the contract's expected results. Avoid computing expected results by duplicating the implementation, layering mocks, or adding generic wrappers. Base performance conclusions on measurements and the environment, and distinguish cold starts from steady-state runs.
-- **Applicability of rules.** Apply new rules to additions and changes in scope. Keep historical issues separate from current findings and avoid repository-wide refactoring.
+- **需求与范围。** 检查实现是否满足功能、学习或验证目标。将改动限制在当前任务内，避免顺手重命名、改签名、全文件格式化或重排逻辑。改编上游代码时，保留与实现或学习目标相关的结构。
+- **职责与抽象。** 检查入口点是否能引导读者直接看清核心计算、数据流与资源使用。仅为真实复用或接口边界拆分代码，省略面向假设性扩展的框架、通用 helper 与继承层级。
+- **接口与状态。** 检查输入、输出、副作用与资源所有权；沿调用方、示例与测试追踪接口变化；对照契约检查清理、异步完成与错误路径，确认资源在最后一次使用后被正确释放。
+- **正确性与边界条件。** 检查与改动相关的约束，包括空输入、长度与索引边界、shape、dtype、device、layout、stride、mask、数值误差容限及受影响的梯度路径。对于 GPU kernel，还需检查线程到数据的映射、越界访问、同步与数据竞争。
+- **通信与并发。** 对于 Ray、NIXL、MPI 或异步 GPU 操作，追踪进程与节点放置、buffer 生命周期、执行顺序与完成条件，核实 API 成功返回后数据何时才真正可安全使用。
+- **验证与性能。** 使用独立参考实现或契约预期结果测试可观测行为，避免通过复制实现代码、叠加 mock 或套通用 wrapper 来算预期结果。性能结论必须基于实测与具体环境，并区分冷启动与稳态运行。
+- **规则适用范围。** 新规则仅适用于本次新增与修改范围内的代码；将历史遗留问题与当前发现分开，避免全仓重构。
 
-### Explicit interfaces and early failures
+### 显式接口与尽早失败
 
-- Access required fields directly. Use explicit data contracts such as `batch["tokens"]`. Avoid probing established interfaces with `getattr` or `hasattr` by default.
-- Call the API for the known third-party version directly. Add adapters, `Protocol`, or interface probing only for actual version requirements.
-- Let failures surface. Do not swallow exceptions, guess substitutes, skip failed items, or automatically switch device, transport, data source, or path. Define any allowed defaults or recovery behavior in the interface or configuration contract in advance.
-- Use `assert condition` for internal invariants and user input validation. Add a brief message when needed. Avoid `raise ValueError`, `raise TypeError`, or `raise RuntimeError` for these checks. Run assertion-dependent checks with assertions enabled, without `python -O`.
-- Catch exceptions only when there is a purpose beyond rewording the error. Make sure necessary cleanup preserves the original task failure.
-- Distinguish missing fields from `None`, `False`, and `0`. Keep valid values when applying defaults and avoid `or default` when it would overwrite them.
+- 直接访问必需字段，使用显式数据契约（例如 `batch["tokens"]`），默认不用 `getattr` 或 `hasattr` 探测既有接口。
+- 直接调用已知第三方版本的 API；仅在确有版本兼容需求时才引入适配器、`Protocol` 或接口探测。
+- 让失败直接暴露。不要吞掉异常、猜测替代值、跳过失败项，或自动切换 device、transport、数据源与路径；任何允许的默认值或恢复行为必须在接口或配置契约中预先定义。
+- 内部不变量与用户输入校验使用 `assert condition`，必要时附简短提示；避免为此写 `raise ValueError`、`raise TypeError` 或 `raise RuntimeError`。运行依赖断言的检查时保持断言启用，不要使用 `python -O`。
+- 仅在除了改写报错文案之外还有实际用途时才捕获异常，并确保必要清理不会掩盖原始任务失败。
+- 区分缺失字段与 `None`、`False`、`0`；应用默认值时保留有效值，避免使用会覆盖合法假值的 `or default`。
 
-### Project purpose and layout
+### 项目定位与目录结构
 
-mylws contains lightweight implementations, standalone learning examples, and notes. Treat `src/myfa` as an implementation module and develop and review it according to its interface contract, correctness, and reuse requirements.
+mylws 包含轻量实现、独立学习示例与笔记。将 `src/myfa` 视为实现模块，按接口契约、正确性与复用要求进行开发与评审。
 
 ```text
-src/<topic>/        Reusable lightweight implementations, such as src/myfa
+src/<topic>/        可复用的轻量实现，例如 src/myfa
 examples/<topic>/
-  main.py           Example entry point (existing names are also fine)
-  requirements.txt  Dependencies for this example
-  README.md         Concepts, environment, run commands, and verification scope
-tests/<topic>/       Standalone tests
-.agents/skills/     Development, review, and testing skills for this project
+  main.py           示例入口（已有其他命名也可）
+  requirements.txt  该示例的依赖
+  README.md         概念、环境、运行命令与验证范围
+tests/<topic>/       独立测试
+.agents/skills/     本项目使用的开发、评审与测试 skills
 ```
 
-- Put importable or callable implementations in `src/<topic>/`, standalone programs that explain concepts or demonstrate usage in `examples/<topic>/`, and standalone tests in `tests/<topic>/`. Keep existing tests where they are.
-- Document `src` interfaces, dependencies, and usage in an existing relevant README, such as `src/README.md`. A separate README for each topic is optional.
-- Apply the following organization rules to `examples/`. Standalone demonstration entry points and example-specific dependency layouts are optional for `src/` modules.
-- Keep each example focused on one question and make it understandable and runnable on its own. Add new examples to the root README.
-- Isolate dependencies by example. Avoid forcing all examples into a single package or environment.
-- Use third-party APIs directly when demonstrating mechanisms such as Ray or NIXL. Avoid copying Carrot's private Ray layer or its trainer and distributed module boundaries.
-- Separate argument parsing from demonstration logic as needed. Extract shared modules only for actual reuse or interface boundaries. Keep two-line operations inline when a wrapper serves no purpose.
-- Document devices, node counts, resources, data paths, run commands, and success criteria in the README. Distinguish illustrative, measured, and unverified capabilities.
-- Keep example assertions, run checks, and verification results in `examples/<topic>/`. Record results briefly in the example README. Running an example alone requires no separate test files or records in `tests/`.
+- 可导入或可调用的实现放在 `src/<topic>/`，解释概念或演示用法的独立程序放在 `examples/<topic>/`，独立测试放在 `tests/<topic>/`；已有测试保留在原位置。
+- `src` 的接口、依赖与用法记录在现有相关 README（如 `src/README.md`）中，无需为每个 topic 单独建 README。
+- 以下组织规则适用于 `examples/`；独立演示入口与按示例隔离的依赖布局对 `src/` 模块为可选项。
+- 每个示例聚焦一个问题，保证可独立理解并运行；新增示例同步登记到根目录 README。
+- 按示例隔离依赖，避免强行把所有示例塞进同一个包或环境。
+- 演示 Ray、NIXL 等机制时直接使用第三方 API，不要照搬 Carrot 的私有 Ray 封装或其 trainer 与分布式模块边界。
+- 按需拆分参数解析与演示逻辑；仅为真实复用或接口边界提取公共模块；两行就能写清的操作直接内联，不要包无意义的 wrapper。
+- 在 README 中记录设备、节点数、资源、数据路径、运行命令与成功标准，并区分示意性、已实测与未验证的能力。
+- 示例的断言、运行检查与验证结果保留在 `examples/<topic>/`，并在示例 README 中简短记录；单独运行示例不需要在 `tests/` 中新增独立测试文件或记录。
 
-### Testing and readability
+### 测试与可读性
 
-Provide lightweight verification that protects actual behavior for features and fixes. Follow [mylws-test](../mylws-test/SKILL.md) to run it. Verify logic independently where possible and reserve long end-to-end runs for behavior that requires them. Add tests for documentation or low-impact changes only when they serve a purpose.
+为新功能与修复提供保护实际行为的轻量级验证，按 [mylws-test](../mylws-test/SKILL.md) 执行。尽可能独立验证逻辑，把耗时的端到端运行留给确实需要的行为；文档或低影响改动仅在确有价值时才补测试。
 
-When adding or changing tests, follow these rules.
+新增或修改测试时遵循以下规则：
 
-- Start each test function with one sentence in Chinese explaining what it verifies. Then construct the inputs, make the call, and assert the result directly.
-- Explain only non-obvious inputs, mock boundaries, and numerical tolerances. Keep obvious blocks free of unnecessary comments and simple assertions free of extra fixtures, helpers, or framework wrappers.
-- Limit conclusions to the environment actually tested. Report syntax, communication, single-node, and cross-node results according to what ran.
+- 每个测试函数开头用一句中文说明验证目标，随后直接构造输入、发起调用并断言结果。
+- 只解释非直观的输入、mock 边界与数值容限；显而易见的步骤不加多余注释，简单断言不套额外 fixture、helper 或框架包装。
+- 结论严格限定在实测环境范围内，按实际运行情况区分汇报语法检查、通信、单节点与跨节点结果。
 
-### Information protection
+### 信息保护
 
-Keep Gemini tokens, secrets, proxy credentials, personal absolute DFS paths, and raw environment dumps out of code, README files, test records, and commits.
-Use verified variables such as `MY_DFS` in reusable commands. See `mylws-test` for path exceptions in one-off user commands.
-Distinguish official sources from internal deployment details in public references. Check logs for sensitive content before adding them to the repository. Store raw remote artifacts in the project directory on the user's DFS.
+不要在代码、README、测试记录与 commit 中出现 Gemini token、密钥、代理凭据、个人绝对 DFS 路径或原始环境转储。可复用命令中使用已验证的变量（如 `MY_DFS`）；一次性用户命令的路径例外见 `mylws-test`。公开引用需区分官方来源与内部部署细节。向仓库添加日志前先检查敏感信息；原始远端产物保存在用户 DFS 的项目目录中。
 
-## Review process
+## 评审流程
 
-Use this process for both Style and Coding (Design), including independent Code Review during development. Apply only the relevant rules when self-reviewing small changes.
+该流程同时适用于 Style 与 Coding (Design) 评审，包括开发过程中的独立 Code Review；小改动自审时仅应用相关条目。
 
-### Scope and evidence
+### 范围与证据
 
-- Confirm the repository root, purpose of the change, and comparison baseline. Report a blocker if the requested project does not match the Git root or the ref is missing. Stay within the requested repository.
-- Include staged, unstaged, and relevant untracked files in a local review. Read the full diff and inspect new files separately. Verify whether dependencies, generated files, and nested repositories are part of the project scope before reviewing them.
-- For branch reviews, confirm source and target and pin their SHAs. Use `git diff <target_sha>...<source_sha>` unless the user specifies a commit or comparison method. Confirm the default branch or source explicitly when needed. State whether workspace changes are included.
-- For PR or MR reviews, verify the repository, source, target, and head SHA from the page. If a fetch is needed, verify the remote first. Review a pinned version without switching the user's workspace. Reconfirm scope if the version changes.
-- Apply lightweight review to `examples/` and the full rules to other implementations in scope. Read the changes and the definitions, callers, configuration, README files, and tests needed to understand their behavior. Distinguish an empty diff from a missing comparison baseline.
-- Default to read-only review. Modify files only when the user also asks for fixes. Commits and published comments require authorization. A review request alone grants no permission to publish.
-- When verification is needed, use [mylws-test](../mylws-test/SKILL.md) to choose the smallest effective scope. Report checks as not run, failed, skipped, or passed as appropriate. A local syntax check verifies syntax only.
+- 确认仓库根目录、改动目的与对比基线；若请求项目与 Git 根目录不匹配或 ref 缺失，直接报告阻塞。操作严格限定在目标仓库内。
+- 本地评审需同时覆盖 staged、unstaged 与相关的 untracked 文件；阅读完整 diff 并单独检查新增文件。评审前先核实依赖、生成文件与嵌套仓库是否属于项目范围。
+- 分支评审先确认 source 与 target 并锁定其 SHA；除非用户另有指定，使用 `git diff <target_sha>...<source_sha>`，必要时向用户确认默认分支或 source，并说明是否包含工作区改动。
+- PR 或 MR 评审先从页面核实仓库、source、target 与 head SHA；如需 fetch 先核实远端。基于锁定版本评审，不要切换用户当前工作区；若版本发生变化则重新确认范围。
+- 对 `examples/` 执行轻量评审，对范围内的其他实现执行完整规则。通读改动以及理解行为所需的定义、调用方、配置、README 与测试；区分空 diff 与对比基线缺失。
+- 默认只读评审，仅在用户明确要求修复时才修改文件。commit 与发布评审评论均需获得授权，单纯的评审请求不包含发布权限。
+- 需要验证时按 [mylws-test](../mylws-test/SKILL.md) 选取最小有效范围，并如实汇报为未运行、失败、跳过或通过；本地语法检查仅能验证语法本身。
 
-### Findings
+### 评审发现
 
-- Report only concrete issues introduced by the change that are worth fixing. Include the file and smallest useful line range, triggering condition, impact, and smallest fix.
-- Merge Style and Coding (Design) findings with the same root cause. Cite multiple locations for design issues when needed to show actual coupling, repeated changes, or a broken contract. Require abstractions only for demonstrated needs.
-- For project-rule findings, cite the applicable rule. Ordinary defects need no forced rule reference. Keep other repositories' conventions and personal preferences out of this project's requirements.
-- **Blocker** covers correctness, security, or data corruption issues that must be fixed. **Major** covers design, maintenance, or verification issues with concrete impact. **Minor** covers style suggestions without behavioral impact. Use the user's priority format when specified.
-- Order the merged findings by severity, then briefly describe scope, verification, and limitations. Report historical issues and open questions separately from findings. If no issue can be confirmed, say so directly.
-- Limit single-category review conclusions to that category. A Style review with no findings covers Style alone.
+- 只报告本次改动引入、值得修复的具体问题，写明文件、最小有效行号范围、触发条件、影响与最小修复方案。
+- 将同一根因的 Style 与 Coding (Design) 问题合并报告。确有耦合、重复改动或契约破坏时再同时引用多处位置；仅在有明确需求时才要求抽象。
+- 涉及项目规范的问题注明对应规则；普通缺陷无需硬套规则引用。不要把其他仓库的习惯或个人偏好强加为本项目要求。
+- **Blocker** 指必须修复的正确性、安全或数据损坏问题；**Major** 指具有实际影响的设计、维护或验证问题；**Minor** 指无行为影响的风格建议。若用户指定了优先级格式，则按用户格式输出。
+- 合并后的问题按严重程度排序，随后简述评审范围、验证情况与局限性。历史问题与开放问题与本次发现分开列出；若无法确认存在问题，直接说明。
+- 单类评审的结论仅覆盖该类范围，例如仅做 Style 评审且无问题时，只说明 Style 无问题。
