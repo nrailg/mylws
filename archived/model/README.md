@@ -34,11 +34,7 @@ CP 组内切分同一条等长、无 padding 的 causal prefill 序列，组间�
 
 rank 0 在分布式模型释放后独立加载官方 Transformers，比较拼回原顺序的 CPU logits。纯 FSDP2 要求 BF16 逐位相同。EP 或 CP 使用固定的 `rtol=0.016, atol=0.03125`，同时输出位模式差异数与最大绝对误差。EP 和 CP 会改变每个 expert 的 GEMM 行数，默认 BLAS 设置在本次测试中超出了容差。分布式 bench 对本地模型和官方模型都使用 cuBLASLt，关闭 BF16 reduced-precision reduction 和 split-K。[PyTorch 2.11 的 BF16 GEMM 设置](https://docs.pytorch.org/docs/2.11/backends.html#torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
 
-小模型的 FP32 检查覆盖输入及参数梯度、零 token 的 expert、跨 rank 的 PLE 历史和 QSA 块筛选。Expert FSDP2 用 `set_gradient_divide_factor(world_size)` 将梯度归一化到各 rank 局部 mean loss 的平均值。`finish_gradients` 归一化 PLE 表的梯度，并在关闭 FSDP2 时归约参数副本。
-
-```bash
-PYTHONPATH=. torchrun --standalone --nproc-per-node=8 tests/my_chunked_ep/check_backward.py
-```
+Expert FSDP2 用 `set_gradient_divide_factor(world_size)` 将梯度归一化到各 rank 局部 mean loss 的平均值。`finish_gradients` 归一化 PLE 表的梯度，并在关闭 FSDP2 时归约参数副本。
 
 ## 实验记录
 
