@@ -18,6 +18,9 @@ from .ep import expert_parallel_forward
 class ParaMeshes:
     dense: DeviceMesh
     cp: DeviceMesh
+    dp_size: int
+    ep_size: int
+    cp_size: int
     ep: DeviceMesh | None = None
     expert_fsdp: DeviceMesh | None = None
 
@@ -33,12 +36,19 @@ def make_meshes(fsdp_size: int | None = None, ep_size: int = 1) -> ParaMeshes:
     replica_dims = ('dp_replicate',) if dp_replica > 1 else ()
 
     # Reserve the CP axis. Each rank still processes a full sequence.
+    cp_size = 1
     dense_grid = init_device_mesh(
         'cuda',
-        (dp_replica, fsdp_size, 1),
+        (dp_replica, fsdp_size, cp_size),
         mesh_dim_names=('dp_replicate', 'dp_shard', 'cp'),
     )
-    meshes = ParaMeshes(dense=dense_grid[(*replica_dims, 'dp_shard')], cp=dense_grid['cp'])
+    meshes = ParaMeshes(
+        dense=dense_grid[(*replica_dims, 'dp_shard')],
+        cp=dense_grid['cp'],
+        dp_size=dp_replica * fsdp_size,
+        ep_size=ep_size,
+        cp_size=cp_size,
+    )
     if ep_size > 1:
         expert_grid = init_device_mesh(
             'cuda',
@@ -54,9 +64,7 @@ def shard_model(
     model: Qwen3MoeForCausalLM, meshes: ParaMeshes, precision: MixedPrecisionPolicy
 ) -> None:
     """先分片各层的 experts，再包装 decoder layer 和根模块。"""
-    assert meshes.ep is None or model.config.num_experts % meshes.ep.size() == 0, (
-        'ep_size must divide num_experts'
-    )
+    assert model.config.num_experts % meshes.ep_size == 0, 'ep_size must divide num_experts'
 
     for layer in model.model.layers:
         if meshes.ep is not None:
@@ -75,6 +83,6 @@ def shard_model(
                 shard_placement_fn=lambda _: Shard(1),
             )
             # EP dispatch 汇集各 DP rank 的梯度贡献。
-            experts.set_gradient_divide_factor(meshes.dense.size())
+            experts.set_gradient_divide_factor(meshes.dp_size)
         fully_shard(layer, mesh=meshes.dense, mp_policy=precision)
     fully_shard(model, mesh=meshes.dense, mp_policy=precision)
