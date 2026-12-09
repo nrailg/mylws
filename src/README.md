@@ -108,7 +108,7 @@ PYTHONPATH=src python -m pytest -v tests/myfa
 依赖 PyTorch、TileLang 和 CUDA GPU。测试额外使用 pytest 和 DeepSeek TileKernels，在仓库根目录运行：
 
 ```bash
-PYTHONPATH=src python -m pytest -q src/my_fp8_quant/test_my_fp8_quant.py
+PYTHONPATH=src python -m pytest -q tests/my_fp8_quant/test_my_fp8_quant.py
 ```
 
 2026-11-18 在单张 H20 上通过 10 项测试。PyTorch reference 覆盖 batch、非连续输入和边界块，DeepSeek TileKernels 的 `per_block_cast` 用于核对 FP8 编码和两种 scale 模式。验证环境为 PyTorch 2.11.0+cu128、TileLang 0.1.9 和 TileKernels `a9dcaf0`。
