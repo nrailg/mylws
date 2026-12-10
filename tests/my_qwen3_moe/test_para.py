@@ -1,6 +1,6 @@
 """用 Ray + pytest 对照 30B Qwen3 MoE 的 BSHD 并行布局（FSDP / EP / CP / HSDP）。
 
-两个布局均使用 HF SDPA，端到端校验 loss 和 grad norm。
+两个布局均使用 HF SDPA，端到端校验 logits、loss 和 grad norm。
 两节点 16 卡用 test_para.sh 拉起 Ray 集群后运行：
     ./tests/my_qwen3_moe/test_para.sh /path/to/Qwen3-30B-A3B
 """
@@ -26,6 +26,9 @@ from transformers import Qwen3MoeForCausalLM
 from my_qwen3_moe.cp import chunk_data_for_dp_cp
 from my_qwen3_moe.para import ParaMeshes, load_model_distributed, make_meshes
 from my_qwen3_moe.router_replay import router_capture_ctx, router_replay_ctx
+
+LOGITS_RTOL = 0.02
+LOGITS_ATOL = 0.05
 
 
 def _init_worker_dist(
@@ -79,7 +82,8 @@ def train_gbs(
     *,
     capture_routing: bool = False,
     replay_routing: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ref_logits: list[torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor], list[str]]:
     """按 gcore 的 SFT loss 对整个 global batch 的有效 target 归一化。"""
     assert not (capture_routing and replay_routing is not None)
     global_n = labels.ne(-100).sum()
@@ -90,7 +94,11 @@ def train_gbs(
     assert input_ids.size(0) % mbs == 0
     input_mbs = input_ids.reshape(-1, mbs, local_seq)
     label_mbs = labels.reshape(-1, mbs, local_seq)
+    if ref_logits is not None:
+        assert len(ref_logits) == len(input_mbs)
     captured_mbs: list[torch.Tensor] = []
+    captured_logits: list[torch.Tensor] = []
+    logits_mismatches: list[str] = []
     batch_loss = torch.zeros((), device=input_ids.device)
     for mb_i, (tokens, targets) in enumerate(zip(input_mbs, label_mbs, strict=True)):
         if replay_routing is None:
@@ -127,8 +135,21 @@ def train_gbs(
                     output_router_logits=False,
                 ).logits
 
-            # gcore SFT 在 fp32 logits 上计算 CE
             assert logits.dtype == torch.bfloat16
+            if ref_logits is None:
+                captured_logits.append(logits.detach().cpu())
+            else:
+                try:
+                    torch.testing.assert_close(
+                        logits.detach().float(),
+                        ref_logits[mb_i].to(device=logits.device, dtype=torch.float32),
+                        rtol=LOGITS_RTOL,
+                        atol=LOGITS_ATOL,
+                    )
+                except AssertionError as error:
+                    logits_mismatches.append(f'logits microbatch {mb_i}: {error}')
+
+            # gcore SFT 在 FP32 logits 上计算 CE。
             loss = F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), reduction='sum')
             loss = loss / global_n
             del logits
@@ -138,10 +159,10 @@ def train_gbs(
 
     dist.all_reduce(batch_loss)
     recorded_routing = torch.stack(captured_mbs) if capture_routing else None
-    return batch_loss, recorded_routing
+    return batch_loss, recorded_routing, captured_logits, logits_mismatches
 
 
-@ray.remote(num_gpus=1, max_calls=1)
+@ray.remote(num_gpus=1, max_calls=1, num_returns=2)
 def _run_case_worker(
     checkpoint: str,
     input_ids: torch.Tensor,
@@ -156,7 +177,8 @@ def _run_case_worker(
     master_port: int,
     capture_routing: bool,
     ref_routing: torch.Tensor | None,
-) -> dict[str, Any]:
+    ref_logits: list[torch.Tensor] | None,
+) -> tuple[dict[str, Any], list[torch.Tensor]]:
     """在单卡 Ray worker 上跑一次 forward/backward，校验 HSDP replica 一致性并回传诊断信息。"""
     device = _init_worker_dist(rank, world_size, master_addr, master_port)
     model = None
@@ -185,7 +207,7 @@ def _run_case_worker(
             replay_routing = ref_routing[rank]
 
         model.zero_grad(set_to_none=True)
-        loss_value, recorded_routing = train_gbs(
+        loss_value, recorded_routing, captured_logits, logits_mismatches = train_gbs(
             model,
             tokens,
             targets,
@@ -194,6 +216,7 @@ def _run_case_worker(
             meshes,
             capture_routing=capture_routing,
             replay_routing=replay_routing,
+            ref_logits=ref_logits,
         )
         loss_value = loss_value.cpu()
 
@@ -236,7 +259,8 @@ def _run_case_worker(
             'total_grad_norm': math.sqrt(total_norm_sq),
             'per_param_grad_norm': per_param_grad_norm,
             'recorded_routing': recorded_routing,
-        }
+            'logits_mismatches': logits_mismatches,
+        }, captured_logits
     finally:
         del model
         torch.cuda.synchronize(device)
@@ -261,8 +285,9 @@ def launch_case(
     *,
     capture_routing: bool = False,
     ref_routing: torch.Tensor | None = None,
-) -> tuple[dict[str, Any], torch.Tensor | None]:
-    """使用前 world_size 个 bundle 启动一组 Ray workers，返回 rank 0 诊断信息和可选路由记录。"""
+    ref_logits: tuple[ray.ObjectRef, ...] | None = None,
+) -> tuple[dict[str, Any], torch.Tensor | None, tuple[ray.ObjectRef, ...]]:
+    """启动 Ray workers 并返回诊断信息、路由记录和各 rank 的 logits ObjectRef。"""
     master_addr = get_bundle_node_ip(pg, bundle_indices[0])
     futures = [
         _run_case_worker.options(
@@ -284,15 +309,23 @@ def launch_case(
             master_port,
             capture_routing,
             ref_routing,
+            ref_logits[rank] if ref_logits is not None else None,
         )
         for rank in range(world_size)
     ]
-    results = ray.get(futures)
+    # 各 rank 的 reference logits 直接交给对应 worker，driver 只取诊断信息。
+    result_refs, logits_refs = zip(*futures, strict=True)
+    results = ray.get(list(result_refs))
     result = results[0]
+    result['logits_mismatches'] = [
+        f'rank {rank} {error}'
+        for rank, rank_result in enumerate(results)
+        for error in rank_result['logits_mismatches']
+    ]
     recorded_routing = None
     if capture_routing:
         recorded_routing = torch.stack([r['recorded_routing'] for r in results])
-    return result, recorded_routing
+    return result, recorded_routing, logits_refs
 
 
 def compare_results(
@@ -307,8 +340,8 @@ def compare_results(
     per_param_rel: float = 0.05,
     atol_per_param: float = 1e-3,
 ) -> None:
-    """仿 gcore-dev 对照 loss、total_grad_norm 和 per_param_grad_norm。"""
-    mismatches: list[str] = []
+    """汇总 logits、loss 和各项 grad norm 的偏差。"""
+    mismatches = list(actual['logits_mismatches'])
 
     loss_rel = abs(actual['loss'] - ref['loss']) / max(abs(ref['loss']), 1e-12)
     if not (math.isfinite(loss_rel) and loss_rel < rtol_loss):
@@ -363,6 +396,7 @@ def compare_results(
 
     metrics = (
         f'{setup} (ep_size={ep_size} cp_size={cp_size}) '
+        f'logits microbatch mismatches={len(actual["logits_mismatches"])}, '
         f'loss={actual["loss"]:.6f} vs {ref["loss"]:.6f} (rel={loss_rel:.6f}), '
         f'total_grad_norm={actual["total_grad_norm"]:.6f} vs {ref["total_grad_norm"]:.6f} '
         f'(rel={gnorm_rel:.6f}), '
@@ -417,7 +451,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
             flush=True,
         )
-        ref, ref_routing = launch_case(
+        ref, ref_routing, ref_logits = launch_case(
             pg,
             bundle_indices,
             checkpoint,
@@ -447,7 +481,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
                 f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
-            actual, _ = launch_case(
+            actual, _, _ = launch_case(
                 pg,
                 bundle_indices,
                 checkpoint,
@@ -460,10 +494,12 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
                 case_cp_size,
                 master_port + idx,
                 ref_routing=ref_routing,
+                ref_logits=ref_logits,
             )
             compare_results(setup, ep_size, case_cp_size, ref, actual)
             print(
-                f'{setup} matches FSDP loss and grad norms (DP={dp_size}, MBS={mbs}, GBS={gbs})',
+                f'{setup} matches FSDP logits, loss and grad norms '
+                f'(DP={dp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
     finally:
