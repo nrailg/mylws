@@ -90,7 +90,11 @@ def load_model_distributed(
             experts_implementation='grouped_mm',
         )
     patch_attn(model)
-    precision = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    precision = MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=False,
+    )
     shard_and_patch_ep(model, meshes, precision)
     shard_model(model, meshes, precision)
     model.to_empty(device=device)
