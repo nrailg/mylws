@@ -312,8 +312,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
     master_port = int(pytestconfig.getoption('--master-port'))
 
     assert dp_size > 0 and dp_size % 2 == 0, 'dp_size must be a positive even integer'
-    assert seq_len >= 2, 'seq_len must be at least 2'
-    assert mbs == 1, 'THD expects mbs == 1'
+    assert mbs == 1, 'Expected mbs == 1'
 
     global_microbatch = mbs * dp_size
     gbs = 2 * global_microbatch if gbs_opt is None else int(gbs_opt)
@@ -331,6 +330,9 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
 
     all_cases = (ref_case, *target_cases)
     max_cp_size = max(cp_size for _, _, _, _, cp_size in all_cases)
+    assert seq_len > 0 and seq_len % (2 * max_cp_size) == 0, (
+        f'seq_len must be a positive multiple of {2 * max_cp_size}'
+    )
     max_gpus = max(world_size for _, world_size, _, _, _ in all_cases)
     ray.init(address='auto')
     pg = None
