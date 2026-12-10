@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
 from types import MethodType
-from typing import Unpack
+from typing import TYPE_CHECKING, Unpack
 
 import torch
 import torch.distributed as dist
@@ -24,6 +24,9 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
+
+if TYPE_CHECKING:
+    from .para import ParaMeshes
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,33 @@ def make_zigzag_layout(
         cu_seqlens_q=torch.tensor(chunk_offsets, dtype=torch.int32, device=device),
         max_seqlen_q=max(chunk_lengths),
         kv_prefixes=(kv_prefixes[0], kv_prefixes[1]),
+    )
+
+
+def chunk_data_for_cp(
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    seg_lens: list[list[int]],  # [[seg_len1, seg_len2, ...], ...]
+    mbs: int,
+    meshes: 'ParaMeshes',
+    rank: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, list[ZigzagLayout]]:
+    """按固定 DP rank 和当前 CP group 切分本 rank 的 microbatches（THD 固定 mbs=1）。"""
+    assert mbs == 1, 'THD expects mbs == 1'
+    dp_rank = rank // meshes.cp_size
+    sample_slice = slice(dp_rank, None, meshes.dp_size)
+    cp_group = meshes.cp_mesh.get_group()
+
+    layouts = [make_zigzag_layout(lengths, cp_group, device) for lengths in seg_lens[sample_slice]]
+    mb_ids = torch.arange(len(layouts), device=device)[:, None]  # [num_mb, 1]
+    idx = torch.stack([layout.token_indices for layout in layouts])  # [num_mb, seq_len // cp_size]
+    tokens = input_ids[sample_slice].to(device)[mb_ids, idx].unsqueeze(1)
+    targets = labels[sample_slice].to(device)[mb_ids, idx].unsqueeze(1)
+    return (
+        tokens,  # [num_mb, 1, seq_len // cp_size]
+        targets,  # [num_mb, 1, seq_len // cp_size]
+        layouts,  # len = num_mb (gbs // dp_size)
     )
 
 
