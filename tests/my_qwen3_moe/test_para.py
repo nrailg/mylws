@@ -23,7 +23,7 @@ from ray_utils import create_placement_group, get_bundle_node_ip, wait_for_gpus
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from transformers import Qwen3MoeForCausalLM
 
-from my_qwen3_moe.cp import chunk_data_for_cp
+from my_qwen3_moe.cp import chunk_data_for_dp_cp
 from my_qwen3_moe.para import ParaMeshes, load_model_distributed, make_meshes
 from my_qwen3_moe.router_replay import router_capture_ctx, router_replay_ctx
 
@@ -71,6 +71,7 @@ def train_gbs(
     input_ids: torch.Tensor,
     labels: torch.Tensor,
     position_ids: torch.Tensor | None,
+    mbs: int,
     meshes: ParaMeshes,
     *,
     capture_routing: bool = False,
@@ -82,16 +83,19 @@ def train_gbs(
     dist.all_reduce(global_n)
     global_n.clamp_min_(1)
 
-    mbs, local_seq = input_ids.shape[1], input_ids.shape[2]
+    local_seq = input_ids.size(1)
+    assert input_ids.size(0) % mbs == 0
+    input_mbs = input_ids.reshape(-1, mbs, local_seq)
+    label_mbs = labels.reshape(-1, mbs, local_seq)
     captured_mbs: list[torch.Tensor] = []
     batch_loss = torch.zeros((), device=input_ids.device)
-    for mb, (tokens, targets) in enumerate(zip(input_ids, labels, strict=True)):
+    for mb_i, (tokens, targets) in enumerate(zip(input_mbs, label_mbs, strict=True)):
         if replay_routing is None:
             replay_ctx = nullcontext()
         else:
             top_k = replay_routing.size(-1)
             mb_indices = [
-                replay_routing[mb, layer_idx].reshape(-1, top_k)
+                replay_routing[mb_i, layer_idx].reshape(-1, top_k)
                 for layer_idx in range(replay_routing.size(1))
             ]
             replay_ctx = router_replay_ctx(model, mb_indices)
@@ -99,7 +103,7 @@ def train_gbs(
         # backward 的 activation checkpoint recompute 也需要保持同一份 replay indices。
         with replay_ctx:
             if capture_routing:
-                with capture_routing(model) as recorded:
+                with router_capture_ctx(model) as recorded:
                     logits = model(
                         input_ids=tokens,
                         position_ids=position_ids,
@@ -165,10 +169,9 @@ def _run_case_worker(
             assert meshes.ep_mesh is None and meshes.fsdp_wo_ep_mesh is None
 
         model = load_model_distributed(checkpoint, device, meshes)
-        tokens, targets, position_ids = chunk_data_for_cp(
+        tokens, targets, position_ids = chunk_data_for_dp_cp(
             input_ids,
             labels,
-            mbs,
             meshes,
             rank,
             device,
@@ -184,6 +187,7 @@ def _run_case_worker(
             tokens,
             targets,
             position_ids,
+            mbs,
             meshes,
             capture_routing=capture_routing,
             replay_routing=replay_routing,
@@ -243,8 +247,8 @@ def launch_case(
     pg: PlacementGroup,
     bundle_indices: list[int],
     checkpoint: str,
-    input_ids_ref: ray.ObjectRef,
-    labels_ref: ray.ObjectRef,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
     mbs: int,
     world_size: int,
     fsdp_size: int,
@@ -253,7 +257,7 @@ def launch_case(
     master_port: int,
     *,
     capture_routing: bool = False,
-    ref_routing_ref: ray.ObjectRef | None = None,
+    ref_routing: torch.Tensor | None = None,
 ) -> tuple[dict[str, Any], torch.Tensor | None]:
     """使用前 world_size 个 bundle 启动一组 Ray workers，返回 rank 0 诊断信息和可选路由记录。"""
     master_addr = get_bundle_node_ip(pg, bundle_indices[0])
@@ -265,8 +269,8 @@ def launch_case(
             )
         ).remote(
             checkpoint,
-            input_ids_ref,
-            labels_ref,
+            input_ids,
+            labels,
             mbs,
             rank,
             world_size,
@@ -276,7 +280,7 @@ def launch_case(
             master_addr,
             master_port,
             capture_routing,
-            ref_routing_ref,
+            ref_routing,
         )
         for rank in range(world_size)
     ]
@@ -376,12 +380,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
 
     assert dp_size > 0 and dp_size % 2 == 0, 'dp_size must be a positive even integer'
     assert mbs > 0, 'mbs must be positive'
-
-    global_microbatch = mbs * dp_size
-    gbs = 2 * global_microbatch if gbs_opt is None else int(gbs_opt)
-    assert gbs > 0 and gbs % global_microbatch == 0, (
-        'gbs must be a positive multiple of mbs * dp_size'
-    )
+    gbs = int(gbs_opt)
 
     # (setup, world_size, fsdp_size, ep_size, cp_size)
     ref_case = ('FSDP', dp_size, dp_size, 1, 1)
@@ -403,8 +402,6 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
         pg, bundle_indices = create_placement_group(max_gpus)
 
         input_ids, labels = fake_data(checkpoint, seq_len, gbs, max_cp_size)
-        input_ids_ref = ray.put(input_ids)
-        labels_ref = ray.put(labels)
 
         setup, world_size, fsdp_size, ep_size, case_cp_size = ref_case
         print(
@@ -416,8 +413,8 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             pg,
             bundle_indices,
             checkpoint,
-            input_ids_ref,
-            labels_ref,
+            input_ids,
+            labels,
             mbs,
             world_size,
             fsdp_size,
@@ -427,7 +424,6 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             capture_routing=True,
         )
         assert ref_routing is not None
-        ref_routing_ref = ray.put(ref_routing)
         print(
             f'{setup} baseline loss={ref["loss"]:.6f}, '
             f'total_grad_norm={ref["total_grad_norm"]:.6f}, '
@@ -447,15 +443,15 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
                 pg,
                 bundle_indices,
                 checkpoint,
-                input_ids_ref,
-                labels_ref,
+                input_ids,
+                labels,
                 mbs,
                 world_size,
                 fsdp_size,
                 ep_size,
                 case_cp_size,
                 master_port + idx,
-                ref_routing_ref=ref_routing_ref,
+                ref_routing=ref_routing,
             )
             compare_results(setup, ep_size, case_cp_size, ref, actual)
             print(
