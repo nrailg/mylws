@@ -29,8 +29,8 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import (
 @dataclass(frozen=True)
 class _KVPrefix:
     indices: torch.Tensor
-    cu_seqlens: torch.Tensor
-    max_seqlen: int
+    cu_seqlens_k: torch.Tensor
+    max_seqlen_k: int
 
 
 @dataclass(frozen=True)
@@ -82,12 +82,12 @@ def make_zigzag_layout(
         kv_prefixes.append(
             _KVPrefix(
                 indices=torch.tensor(kv_indices, dtype=torch.long, device=device),
-                cu_seqlens=torch.tensor(
+                cu_seqlens_k=torch.tensor(
                     [offset * prefix_chunks for offset in chunk_offsets],
                     dtype=torch.int32,
                     device=device,
                 ),
-                max_seqlen=max(chunk_lengths) * prefix_chunks,
+                max_seqlen_k=max(chunk_lengths) * prefix_chunks,
             )
         )
 

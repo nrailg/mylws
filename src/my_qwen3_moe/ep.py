@@ -69,7 +69,7 @@ def _local_experts(
 
     if rows.size(0) == 0:
         # Empty slices keep both parameters in the graph with zero gradients.
-        # fix: is that necessary?
+        # FIXME: is that necessary?
         return rows.to(down_proj.dtype) + gate_up_proj[:0].sum() + down_proj[:0].sum()
 
     offsets = counts.cumsum(0, dtype=torch.int32)
