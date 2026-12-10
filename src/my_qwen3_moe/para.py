@@ -89,7 +89,7 @@ def load_model_distributed(
             attn_implementation='flash_attention_4',
             experts_implementation='grouped_mm',
         )
-    patch_attn(model)
+    patch_attn(model, meshes.cp_mesh)
     precision = MixedPrecisionPolicy(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.float32,

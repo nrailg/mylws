@@ -1,6 +1,6 @@
 """用 Ray + pytest 对照 30B Qwen3 MoE 的 BSHD 并行布局（FSDP / EP / CP / HSDP）。
 
-cp_size=1 直接走原生 HF SDPA，cp_size>1 走 zigzag FA4 CP，端到端校验 loss 和逐参数梯度。
+cp_size=1 直接走原版 HF FA4，cp_size>1 走 zigzag FA4 CP，端到端校验 loss 和逐参数梯度。
 两节点 16 卡用 test_parallel.sh 拉起 Ray 集群后运行：
     ./tests/my_qwen3_moe/test_parallel.sh /path/to/Qwen3-30B-A3B
 """
@@ -20,7 +20,7 @@ from ray_utils import create_placement_group, get_bundle_node_ip, wait_for_gpus
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from transformers import Qwen3MoeForCausalLM
 
-from my_qwen3_moe.cp import ZigzagLayout, chunk_data_for_cp
+from my_qwen3_moe.cp import chunk_data_for_cp
 from my_qwen3_moe.para import ParaMeshes, load_model_distributed, make_meshes
 
 
@@ -66,7 +66,7 @@ def train_gbs(
     model: Qwen3MoeForCausalLM,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
-    layouts: list[ZigzagLayout] | None,
+    position_ids: torch.Tensor | None,
     meshes: ParaMeshes,
 ) -> torch.Tensor:
     """按 gcore 的 SFT loss 对整个 global batch 的有效 target 归一化。"""
@@ -75,22 +75,13 @@ def train_gbs(
     global_n.clamp_min_(1)
 
     batch_loss = torch.zeros((), device=input_ids.device)
-    for mb, (tokens, targets) in enumerate(zip(input_ids, labels, strict=True)):
-        if layouts is None:
-            logits = model(
-                input_ids=tokens,
-                use_cache=False,
-                output_router_logits=False,
-            ).logits
-        else:
-            layout = layouts[mb]
-            logits = model(
-                input_ids=tokens,
-                position_ids=layout.position_ids.unsqueeze(0),
-                cp_layout=layout,
-                use_cache=False,
-                output_router_logits=False,
-            ).logits
+    for tokens, targets in zip(input_ids, labels, strict=True):
+        logits = model(
+            input_ids=tokens,
+            position_ids=position_ids,
+            use_cache=False,
+            output_router_logits=False,
+        ).logits
         assert logits.dtype == torch.bfloat16
         # gcore SFT 在 FP32 logits 上计算 CE。
         loss = F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), reduction='sum')
@@ -133,28 +124,17 @@ def _run_case_worker(
             assert meshes.ep_mesh is None and meshes.fsdp_wo_ep_mesh is None
 
         model = load_model_distributed(checkpoint, device, meshes)
-        if cp_size == 1:
-            assert mbs == 1, 'Expected mbs == 1'
-            # cp_size=1 直接走原生 HF SDPA，作为 CP 路径的独立参考实现。
-            model.set_attn_implementation('sdpa')
-            sample_slice = slice(rank, None, meshes.dp_size)
-            tokens = input_ids[sample_slice].unsqueeze(1).to(device)
-            targets = labels[sample_slice].unsqueeze(1).to(device)
-            layouts = None
-        else:
-            seg_lens = [[input_ids.size(1)]] * input_ids.size(0)
-            tokens, targets, layouts = chunk_data_for_cp(
-                input_ids,
-                labels,
-                seg_lens,
-                mbs,
-                meshes,
-                rank,
-                device,
-            )
+        tokens, targets, position_ids = chunk_data_for_cp(
+            input_ids,
+            labels,
+            mbs,
+            meshes,
+            rank,
+            device,
+        )
 
         model.zero_grad(set_to_none=True)
-        loss_value = train_gbs(model, tokens, targets, layouts, meshes).cpu()
+        loss_value = train_gbs(model, tokens, targets, position_ids, meshes).cpu()
 
         # TODO 通过 R3 选专家，更加严格的逐参数 Grad 检查。
         gradients: dict[str, torch.Tensor] | None = {} if rank == 0 else None
@@ -312,7 +292,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
     master_port = int(pytestconfig.getoption('--master-port'))
 
     assert dp_size > 0 and dp_size % 2 == 0, 'dp_size must be a positive even integer'
-    assert mbs == 1, 'Expected mbs == 1'
+    assert mbs > 0, 'mbs must be positive'
 
     global_microbatch = mbs * dp_size
     gbs = 2 * global_microbatch if gbs_opt is None else int(gbs_opt)
@@ -349,7 +329,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
 
         setup, world_size, fsdp_size, ep_size, case_cp_size = ref_case
         print(
-            f'Running baseline {setup} (BF16 SDPA, GPUs={world_size}, DP={dp_size}, '
+            f'Running baseline {setup} (BF16 FA4, GPUs={world_size}, DP={dp_size}, '
             f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
             flush=True,
         )
@@ -371,9 +351,8 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
         for idx, (setup, world_size, fsdp_size, ep_size, case_cp_size) in enumerate(
             target_cases, start=1
         ):
-            backend = 'BF16 SDPA' if case_cp_size == 1 else 'BF16 FA4'
             print(
-                f'Checking {setup} ({backend}, GPUs={world_size}, DP={dp_size}, '
+                f'Checking {setup} (BF16 FA4, GPUs={world_size}, DP={dp_size}, '
                 f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
