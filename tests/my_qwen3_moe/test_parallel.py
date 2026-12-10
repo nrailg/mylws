@@ -129,7 +129,7 @@ def train_gbs(
     return batch_loss
 
 
-@ray.remote(num_gpus=1, num_returns=2, max_calls=1)
+@ray.remote(num_gpus=1, max_calls=1)
 def _run_case_worker(
     checkpoint: str,
     input_ids: torch.Tensor,
@@ -228,13 +228,11 @@ def launch_case(
     ep_size: int,
     cp_size: int,
     master_port: int,
-) -> tuple[torch.Tensor, list[ray.ObjectRef]]:
-    """使用前 world_size 个 bundle 启动一组 Ray workers，等待完成后返回 loss 与梯度 refs。"""
+) -> tuple[torch.Tensor, list[dict[str, torch.Tensor]]]:
+    """使用前 world_size 个 bundle 启动一组 Ray workers，等待完成后把 loss 和本地梯度拿回 driver。"""
     master_addr = get_bundle_node_ip(pg, bundle_indices[0])
-    loss_refs: list[ray.ObjectRef] = []
-    grad_refs: list[ray.ObjectRef] = []
-    for rank in range(world_size):
-        loss_ref, grad_ref = _run_case_worker.options(
+    futures = [
+        _run_case_worker.options(
             scheduling_strategy=PlacementGroupSchedulingStrategy(
                 placement_group=pg,
                 placement_group_bundle_index=bundle_indices[rank],
@@ -253,41 +251,36 @@ def launch_case(
             master_addr,
             master_port,
         )
-        loss_refs.append(loss_ref)
-        grad_refs.append(grad_ref)
-
-    losses = ray.get(loss_refs)
-    return losses[0], grad_refs
+        for rank in range(world_size)
+    ]
+    results = ray.get(futures)
+    return results[0][0], [grads for _, grads in results]
 
 
 def compare_gradients(
     setup: str,
     ep_size: int,
     cp_size: int,
-    base_loss: torch.Tensor,
-    base_grad_refs: list[ray.ObjectRef],
-    target_loss: torch.Tensor,
-    target_grad_refs: list[ray.ObjectRef | None],
+    ref_loss: torch.Tensor,
+    ref_grads: list[dict[str, torch.Tensor]],
+    loss: torch.Tensor,
+    grads: list[dict[str, torch.Tensor]],
 ) -> None:
-    """逐 baseline shard 对比 loss 和全模型梯度（按需拉取，避免 driver 内存峰值翻倍）。"""
-    torch.testing.assert_close(target_loss, base_loss, atol=0, rtol=5e-3)
+    """在 driver 本地直接逐 shard 对比 loss 和全模型梯度。"""
+    torch.testing.assert_close(loss, ref_loss, atol=0, rtol=5e-3)
 
-    base_world = len(base_grad_refs)
-    target_world = len(target_grad_refs)
-    assert target_world % base_world == 0
-    shards_per_base = target_world // base_world
+    ref_world = len(ref_grads)
+    target_world = len(grads)
+    assert target_world % ref_world == 0
+    shards_per_ref = target_world // ref_world
 
     gradient_squares = torch.zeros(3, dtype=torch.float64)
-    for base_rank in range(base_world):
-        expected_grads = ray.get(base_grad_refs[base_rank])
-        start = base_rank * shards_per_base
-        target_parts = [ray.get(target_grad_refs[start + i]) for i in range(shards_per_base)]
-        for i in range(shards_per_base):
-            target_grad_refs[start + i] = None
-
+    for ref_rank, expected_grads in enumerate(ref_grads):
+        start = ref_rank * shards_per_ref
+        target_parts = grads[start : start + shards_per_ref]
         assert set(expected_grads) == set(target_parts[0])
         for name, expected in expected_grads.items():
-            if shards_per_base == 1:
+            if shards_per_ref == 1:
                 actual = target_parts[0][name]
             else:
                 actual = torch.cat([part[name] for part in target_parts], dim=0)
@@ -299,14 +292,13 @@ def compare_gradients(
                     expected.square().sum(),
                 )
             )
-        del expected_grads, target_parts
 
     difference_norm, actual_norm, expected_norm = gradient_squares.sqrt().tolist()
     norm_error = abs(actual_norm / expected_norm - 1)
     relative_l2 = difference_norm / expected_norm
     metrics = (
         f'{setup} (ep_size={ep_size} cp_size={cp_size}) '
-        f'loss={target_loss.item():.6f} vs {base_loss.item():.6f}, '
+        f'loss={loss.item():.6f} vs {ref_loss.item():.6f}, '
         f'gradient relative L2={relative_l2:.2%}, norm error={norm_error:.2%}'
     )
     # BF16 can change top-k expert choices. Compare the full-model gradient.
@@ -324,15 +316,16 @@ def test_qwen3_moe_para(
 ) -> None:
     """固定 dp_size，用 Ray 对照多种并行布局（FSDP / EP / CP / HSDP）。"""
     # (setup, world_size, fsdp_size, ep_size, cp_size)
-    cases = (
-        ('FSDP', dp_size, dp_size, 1, 1),
+    ref_case = ('FSDP', dp_size, dp_size, 1, 1)
+    target_cases = (
         ('FSDP+EP', dp_size, dp_size, 2, 1),
         ('FSDP+CP', dp_size * 2, dp_size * 2, 1, 2),
         ('HSDP+EP+CP', dp_size * 2, dp_size, 2, 2),
     )
 
-    max_cp_size = max(cp_size for _, _, _, _, cp_size in cases)
-    max_gpus = max(world_size for _, world_size, _, _, _ in cases)
+    all_cases = (ref_case, *target_cases)
+    max_cp_size = max(cp_size for _, _, _, _, cp_size in all_cases)
+    max_gpus = max(world_size for _, world_size, _, _, _ in all_cases)
     ray.init(address='auto')
     pg = None
     try:
@@ -347,15 +340,37 @@ def test_qwen3_moe_para(
         labels_ref = ray.put(labels)
         doc_lengths_ref = ray.put(doc_lengths)
 
-        base_loss = None
-        base_grad_refs: list[ray.ObjectRef] | None = None
-        for idx, (setup, world_size, fsdp_size, ep_size, case_cp_size) in enumerate(cases):
+        setup, world_size, fsdp_size, ep_size, case_cp_size = ref_case
+        print(
+            f'Running baseline {setup} (BF16 FA4, GPUs={world_size}, DP={dp_size}, '
+            f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
+            flush=True,
+        )
+        ref_loss, ref_grads = launch_case(
+            pg,
+            bundle_indices,
+            checkpoint,
+            input_ids_ref,
+            labels_ref,
+            doc_lengths_ref,
+            mbs,
+            world_size,
+            fsdp_size,
+            ep_size,
+            case_cp_size,
+            master_port,
+        )
+        print(f'{setup} baseline loss={ref_loss.item():.6f}', flush=True)
+
+        for idx, (setup, world_size, fsdp_size, ep_size, case_cp_size) in enumerate(
+            target_cases, start=1
+        ):
             print(
                 f'Checking {setup} (BF16 FA4, GPUs={world_size}, DP={dp_size}, '
                 f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
-            loss_value, grad_refs = launch_case(
+            loss, grads = launch_case(
                 pg,
                 bundle_indices,
                 checkpoint,
@@ -369,26 +384,12 @@ def test_qwen3_moe_para(
                 case_cp_size,
                 master_port + idx,
             )
-            if base_grad_refs is None:
-                base_loss = loss_value
-                base_grad_refs = grad_refs
-                print(f'{setup} baseline loss={base_loss.item():.6f}', flush=True)
-            else:
-                assert base_loss is not None
-                compare_gradients(
-                    setup,
-                    ep_size,
-                    case_cp_size,
-                    base_loss,
-                    base_grad_refs,
-                    loss_value,
-                    grad_refs,
-                )
-                del grad_refs
-                print(
-                    f'{setup} matches FSDP loss and gradients (DP={dp_size}, MBS={mbs}, GBS={gbs})',
-                    flush=True,
-                )
+            compare_gradients(setup, ep_size, case_cp_size, ref_loss, ref_grads, loss, grads)
+            del grads
+            print(
+                f'{setup} matches FSDP loss and gradients (DP={dp_size}, MBS={mbs}, GBS={gbs})',
+                flush=True,
+            )
     finally:
         if pg is not None:
             remove_placement_group(pg)
