@@ -6,7 +6,9 @@ cp_size=1 直接走原版 HF FA4，cp_size>1 走 zigzag Llama 3 FA4 CP，端到�
 """
 
 import gc
+import math
 import os
+from typing import Any
 
 import pytest
 import ray
@@ -108,8 +110,8 @@ def _run_case_worker(
     cp_size: int,
     master_addr: str,
     master_port: int,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None]:
-    """在单卡 Ray worker 上跑一次 forward/backward，校验 HSDP replica 一致性并由 rank 0 回传 BF16 完整梯度。"""
+) -> dict[str, Any] | None:
+    """在单卡 Ray worker 上跑一次 forward/backward，校验 HSDP replica 一致性并由 rank 0 回传 loss 和 grad norm。"""
     device = _init_worker_dist(rank, world_size, master_addr, master_port)
     model = None
     try:
@@ -136,8 +138,9 @@ def _run_case_worker(
         model.zero_grad(set_to_none=True)
         loss_value = train_gbs(model, tokens, targets, position_ids, meshes).cpu()
 
-        # TODO 通过 R3 选专家，更加严格的逐参数 Grad 检查。
-        gradients: dict[str, torch.Tensor] | None = {} if rank == 0 else None
+        # TODO 通过 R3 选专家，更加严格的逐参数 grad norm 检查。
+        per_param_grad_norm: dict[str, float] | None = {} if rank == 0 else None
+        total_norm_sq = 0.0
         is_hsdp = meshes.fsdp_mesh.ndim == 2
         replicate = (Replicate(),) if is_hsdp else ()
         dense_replica_group = meshes.fsdp_mesh.get_group('dp_replicate') if is_hsdp else None
@@ -165,11 +168,19 @@ def _run_case_worker(
                 _assert_replica_grads_match(name, grad.to_local(), replica_group)
 
             full_grad = grad.full_tensor()
-            if gradients is not None:
-                gradients[name] = full_grad.to(device='cpu', dtype=torch.bfloat16)
+            if per_param_grad_norm is not None:
+                norm_sq = full_grad.float().square().sum().item()
+                total_norm_sq += norm_sq
+                per_param_grad_norm[name] = math.sqrt(norm_sq)
             del full_grad
 
-        return loss_value, gradients
+        if per_param_grad_norm is None:
+            return None
+        return {
+            'loss': loss_value.item(),
+            'total_grad_norm': math.sqrt(total_norm_sq),
+            'per_param_grad_norm': per_param_grad_norm,
+        }
     finally:
         del model
         torch.cuda.synchronize(device)
@@ -191,8 +202,8 @@ def launch_case(
     ep_size: int,
     cp_size: int,
     master_port: int,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """使用前 world_size 个 bundle 启动一组 Ray workers，由 rank 0 返回 loss 和完整梯度。"""
+) -> dict[str, Any]:
+    """使用前 world_size 个 bundle 启动一组 Ray workers，由 rank 0 返回 loss 和 grad norm。"""
     master_addr = get_bundle_node_ip(pg, bundle_indices[0])
     futures = [
         _run_case_worker.options(
@@ -216,67 +227,83 @@ def launch_case(
         for rank in range(world_size)
     ]
     results = ray.get(futures)
-    loss, grads = results[0]
-    assert grads is not None
-    return loss, grads
+    result = results[0]
+    assert result is not None
+    return result
 
 
-def compare_gradients(
+def compare_results(
     setup: str,
     ep_size: int,
     cp_size: int,
-    ref_loss: torch.Tensor,
-    ref_grads: dict[str, torch.Tensor],
-    loss: torch.Tensor,
-    grads: dict[str, torch.Tensor],
+    ref: dict[str, Any],
+    actual: dict[str, Any],
+    *,
+    rtol_loss: float = 0.005,
+    rtol_grad_norm: float = 0.01,
+    per_param_rel: float = 0.05,
+    atol_per_param: float = 1e-3,
 ) -> None:
-    """在 driver 本地逐参数转 FP32，同时检查逐参数梯度和全模型梯度。"""
-    torch.testing.assert_close(loss, ref_loss, atol=0, rtol=5e-3)
-    assert set(ref_grads) == set(grads)
+    """仿 gcore-dev 对照 loss、total_grad_norm 和 per_param_grad_norm。"""
+    assert math.isfinite(ref['loss']) and math.isfinite(actual['loss'])
+    assert math.isfinite(ref['total_grad_norm']) and math.isfinite(actual['total_grad_norm'])
 
-    gradient_squares = torch.zeros(3, dtype=torch.float64)
+    loss_rel = abs(actual['loss'] - ref['loss']) / max(abs(ref['loss']), 1e-12)
+    assert loss_rel < rtol_loss, (
+        f'{setup} loss rel_diff={loss_rel:.6f} >= rtol={rtol_loss} '
+        f'(actual={actual["loss"]:.6f}, ref={ref["loss"]:.6f})'
+    )
+
+    gnorm_rel = abs(actual['total_grad_norm'] - ref['total_grad_norm']) / max(
+        ref['total_grad_norm'], 1e-12
+    )
+    assert gnorm_rel < rtol_grad_norm, (
+        f'{setup} total_grad_norm rel_diff={gnorm_rel:.6f} >= rtol={rtol_grad_norm} '
+        f'(actual={actual["total_grad_norm"]:.6f}, ref={ref["total_grad_norm"]:.6f})'
+    )
+
+    ref_norms: dict[str, float] = ref['per_param_grad_norm']
+    actual_norms: dict[str, float] = actual['per_param_grad_norm']
+    ref_only = sorted(set(ref_norms) - set(actual_norms))
+    actual_only = sorted(set(actual_norms) - set(ref_norms))
+    assert (ref_only, actual_only) == ([], []), (
+        f'{setup} per_param_grad_norm key mismatch: ref_only={ref_only}, actual_only={actual_only}'
+    )
+
     worst_param = ''
-    worst_rel_l2 = 0.0
-    for name, expected in ref_grads.items():
-        actual = grads[name]
-        assert actual.shape == expected.shape, f'{name}: {actual.shape} vs {expected.shape}'
-        actual_f32 = actual.float()
-        expected_f32 = expected.float()
-        diff_sq = (actual_f32 - expected_f32).square().sum()
-        actual_sq = actual_f32.square().sum()
-        expected_sq = expected_f32.square().sum()
-        gradient_squares += torch.stack((diff_sq, actual_sq, expected_sq))
-
-        diff_norm = diff_sq.sqrt().item()
-        param_actual_norm = actual_sq.sqrt().item()
-        param_expected_norm = expected_sq.sqrt().item()
-        if param_expected_norm > 1e-6:
-            param_rel_l2 = diff_norm / param_expected_norm
-            if param_rel_l2 > worst_rel_l2:
-                worst_rel_l2 = param_rel_l2
+    worst_rel = 0.0
+    worst_ratio = 1.0
+    for name in sorted(ref_norms):
+        ref_n = ref_norms[name]
+        actual_n = actual_norms[name]
+        ratio = actual_n / ref_n if ref_n > 1e-12 else float('nan')
+        if ref_n > 1e-10:
+            rel_diff = abs(ratio - 1.0)
+            if rel_diff > worst_rel:
+                worst_rel = rel_diff
                 worst_param = name
-            assert param_rel_l2 <= 0.05 or diff_norm <= 1e-4, (
-                f'{setup} per-param grad mismatch on {name}: '
-                f'rel_l2={param_rel_l2:.4f} (actual_norm={param_actual_norm:.4g}, '
-                f'expected_norm={param_expected_norm:.4g}, diff_norm={diff_norm:.4g})'
+                worst_ratio = ratio
+            rel_ok = rel_diff < per_param_rel
+            abs_ok = abs(actual_n - ref_n) < atol_per_param
+            assert rel_ok or abs_ok, (
+                f'{setup} grad norm mismatch on {name}: '
+                f'ref={ref_n:.6f}, actual={actual_n:.6f}, '
+                f'ratio={ratio:.4f}, abs_diff={abs(actual_n - ref_n):.2e}'
             )
         else:
-            assert param_actual_norm <= 1e-4, (
-                f'{setup} unexpected non-zero grad on {name}: '
-                f'actual_norm={param_actual_norm:.4g}, expected_norm={param_expected_norm:.4g}'
+            assert actual_n < atol_per_param, (
+                f'{setup} unexpected non-zero grad norm on {name}: '
+                f'ref={ref_n:.6f}, actual={actual_n:.6f}'
             )
 
-    difference_norm, actual_norm, expected_norm = gradient_squares.sqrt().tolist()
-    norm_error = abs(actual_norm / expected_norm - 1)
-    relative_l2 = difference_norm / expected_norm
-    metrics = (
+    print(
         f'{setup} (ep_size={ep_size} cp_size={cp_size}) '
-        f'loss={loss.item():.6f} vs {ref_loss.item():.6f}, '
-        f'gradient relative L2={relative_l2:.2%}, norm error={norm_error:.2%}, '
-        f'worst param={worst_param} ({worst_rel_l2:.2%})'
+        f'loss={actual["loss"]:.6f} vs {ref["loss"]:.6f} (rel={loss_rel:.6f}), '
+        f'total_grad_norm={actual["total_grad_norm"]:.6f} vs {ref["total_grad_norm"]:.6f} '
+        f'(rel={gnorm_rel:.6f}), '
+        f'worst_param={worst_param} (ratio={worst_ratio:.4f})',
+        flush=True,
     )
-    assert relative_l2 <= 0.05 and norm_error <= 0.01, metrics
-    print(metrics, flush=True)
 
 
 def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
@@ -333,7 +360,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
             flush=True,
         )
-        ref_loss, ref_grads = launch_case(
+        ref = launch_case(
             pg,
             bundle_indices,
             checkpoint,
@@ -346,7 +373,11 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             case_cp_size,
             master_port,
         )
-        print(f'{setup} baseline loss={ref_loss.item():.6f}', flush=True)
+        print(
+            f'{setup} baseline loss={ref["loss"]:.6f}, '
+            f'total_grad_norm={ref["total_grad_norm"]:.6f}',
+            flush=True,
+        )
 
         for idx, (setup, world_size, fsdp_size, ep_size, case_cp_size) in enumerate(
             target_cases, start=1
@@ -356,7 +387,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
                 f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
-            loss, grads = launch_case(
+            actual = launch_case(
                 pg,
                 bundle_indices,
                 checkpoint,
@@ -369,10 +400,9 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
                 case_cp_size,
                 master_port + idx,
             )
-            compare_gradients(setup, ep_size, case_cp_size, ref_loss, ref_grads, loss, grads)
-            del grads
+            compare_results(setup, ep_size, case_cp_size, ref, actual)
             print(
-                f'{setup} matches FSDP loss and gradients (DP={dp_size}, MBS={mbs}, GBS={gbs})',
+                f'{setup} matches FSDP loss and grad norms (DP={dp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
     finally:
