@@ -101,7 +101,8 @@ def expert_parallel_forward(
 
     # A global expert sort packs routes by destination, then by local expert.
     send_order = expert_ids.argsort()
-    send_rows = hidden_states.index_select(0, send_order // num_top_k)
+    # Match the HF grouped path when accumulating gradients for repeated tokens.
+    send_rows = hidden_states[send_order // num_top_k]
     recv_rows = all_to_all_single(send_rows, recv_sizes, send_sizes, ep_group)
 
     # Regroup the received source blocks by local expert for grouped GEMM.

@@ -1,6 +1,6 @@
 """用 Ray + pytest 对照 30B Qwen3 MoE 的 BSHD 并行布局（FSDP / EP / CP / HSDP）。
 
-cp_size=1 直接走原版 HF FA4，cp_size>1 走 zigzag Llama 3 FA4 CP，端到端校验 loss 和逐参数梯度。
+两个布局均使用 HF SDPA，端到端校验 loss 和 grad norm。
 两节点 16 卡用 test_para.sh 拉起 Ray 集群后运行：
     ./tests/my_qwen3_moe/test_para.sh /path/to/Qwen3-30B-A3B
 """
@@ -39,6 +39,9 @@ def _init_worker_dist(
 
     device = torch.device('cuda', 0)
     torch.cuda.set_device(device)
+    # FSDP 与 EP 的 expert batch shape 不同，使用相同的 BF16 GEMM reduction 精度。
+    torch.backends.cuda.preferred_blas_library('cublaslt')
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
     dist.init_process_group(
         backend='nccl',
         rank=rank,
@@ -305,39 +308,42 @@ def compare_results(
     atol_per_param: float = 1e-3,
 ) -> None:
     """仿 gcore-dev 对照 loss、total_grad_norm 和 per_param_grad_norm。"""
-    assert math.isfinite(ref['loss']) and math.isfinite(actual['loss'])
-    assert math.isfinite(ref['total_grad_norm']) and math.isfinite(actual['total_grad_norm'])
+    mismatches: list[str] = []
 
     loss_rel = abs(actual['loss'] - ref['loss']) / max(abs(ref['loss']), 1e-12)
-    assert loss_rel < rtol_loss, (
-        f'{setup} loss rel_diff={loss_rel:.6f} >= rtol={rtol_loss} '
-        f'(actual={actual["loss"]:.6f}, ref={ref["loss"]:.6f})'
-    )
+    if not (math.isfinite(loss_rel) and loss_rel < rtol_loss):
+        mismatches.append(f'loss rel_diff={loss_rel:.6f}, rtol={rtol_loss}')
 
     gnorm_rel = abs(actual['total_grad_norm'] - ref['total_grad_norm']) / max(
         ref['total_grad_norm'], 1e-12
     )
-    assert gnorm_rel < rtol_grad_norm, (
-        f'{setup} total_grad_norm rel_diff={gnorm_rel:.6f} >= rtol={rtol_grad_norm} '
-        f'(actual={actual["total_grad_norm"]:.6f}, ref={ref["total_grad_norm"]:.6f})'
-    )
+    if not (math.isfinite(gnorm_rel) and gnorm_rel < rtol_grad_norm):
+        mismatches.append(f'total_grad_norm rel_diff={gnorm_rel:.6f}, rtol={rtol_grad_norm}')
 
     ref_norms: dict[str, float] = ref['per_param_grad_norm']
     actual_norms: dict[str, float] = actual['per_param_grad_norm']
     ref_only = sorted(set(ref_norms) - set(actual_norms))
     actual_only = sorted(set(actual_norms) - set(ref_norms))
-    assert (ref_only, actual_only) == ([], []), (
-        f'{setup} per_param_grad_norm key mismatch: ref_only={ref_only}, actual_only={actual_only}'
-    )
+    if ref_only or actual_only:
+        mismatches.append(
+            f'per_param_grad_norm key mismatch: ref_only={ref_only}, actual_only={actual_only}'
+        )
 
     worst_param = ''
     worst_rel = 0.0
     worst_ratio = 1.0
-    for name in sorted(ref_norms):
+    shared_params = ref_norms.keys() & actual_norms.keys()
+    param_mismatches: list[str] = []
+    for name in sorted(shared_params):
         ref_n = ref_norms[name]
         actual_n = actual_norms[name]
-        ratio = actual_n / ref_n if ref_n > 1e-12 else float('nan')
+        if not (math.isfinite(ref_n) and math.isfinite(actual_n)):
+            param_mismatches.append(
+                f'non-finite grad norm on {name}: ref={ref_n}, actual={actual_n}'
+            )
+            continue
         if ref_n > 1e-10:
+            ratio = actual_n / ref_n
             rel_diff = abs(ratio - 1.0)
             if rel_diff > worst_rel:
                 worst_rel = rel_diff
@@ -345,25 +351,27 @@ def compare_results(
                 worst_ratio = ratio
             rel_ok = rel_diff < per_param_rel
             abs_ok = abs(actual_n - ref_n) < atol_per_param
-            assert rel_ok or abs_ok, (
-                f'{setup} grad norm mismatch on {name}: '
-                f'ref={ref_n:.6f}, actual={actual_n:.6f}, '
-                f'ratio={ratio:.4f}, abs_diff={abs(actual_n - ref_n):.2e}'
-            )
-        else:
-            assert actual_n < atol_per_param, (
-                f'{setup} unexpected non-zero grad norm on {name}: '
-                f'ref={ref_n:.6f}, actual={actual_n:.6f}'
+            if not (rel_ok or abs_ok):
+                param_mismatches.append(
+                    f'grad norm mismatch on {name}: ref={ref_n:.6f}, actual={actual_n:.6f}, '
+                    f'ratio={ratio:.4f}, abs_diff={abs(actual_n - ref_n):.2e}'
+                )
+        elif actual_n >= atol_per_param:
+            param_mismatches.append(
+                f'unexpected non-zero grad norm on {name}: ref={ref_n:.6f}, actual={actual_n:.6f}'
             )
 
-    print(
+    metrics = (
         f'{setup} (ep_size={ep_size} cp_size={cp_size}) '
         f'loss={actual["loss"]:.6f} vs {ref["loss"]:.6f} (rel={loss_rel:.6f}), '
         f'total_grad_norm={actual["total_grad_norm"]:.6f} vs {ref["total_grad_norm"]:.6f} '
         f'(rel={gnorm_rel:.6f}), '
-        f'worst_param={worst_param} (ratio={worst_ratio:.4f})',
-        flush=True,
+        f'grad norm checks passed={len(shared_params) - len(param_mismatches)}/{len(shared_params)}, '
+        f'worst_param={worst_param} (ratio={worst_ratio:.4f})'
     )
+    mismatches.extend(param_mismatches)
+    assert not mismatches, '\n'.join((metrics, *mismatches))
+    print(metrics, flush=True)
 
 
 def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
@@ -405,7 +413,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
 
         setup, world_size, fsdp_size, ep_size, case_cp_size = ref_case
         print(
-            f'Running baseline {setup} (BF16 FA4, GPUs={world_size}, DP={dp_size}, '
+            f'Running baseline {setup} (BF16 SDPA, GPUs={world_size}, DP={dp_size}, '
             f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
             flush=True,
         )
@@ -435,7 +443,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             target_cases, start=1
         ):
             print(
-                f'Checking {setup} (BF16 FA4, GPUs={world_size}, DP={dp_size}, '
+                f'Checking {setup} (BF16 SDPA, GPUs={world_size}, DP={dp_size}, '
                 f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
