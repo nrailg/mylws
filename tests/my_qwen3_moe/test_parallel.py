@@ -143,8 +143,8 @@ def _run_case_worker(
     cp_size: int,
     master_addr: str,
     master_port: int,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """在单卡 Ray worker 上跑一次 forward/backward，并把本 rank 的本地梯度回传给 driver。"""
+) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None]:
+    """在单卡 Ray worker 上跑一次 forward/backward，由 rank 0 把完整参数梯度回传给 driver。"""
     os.environ['MASTER_ADDR'] = master_addr
     os.environ['MASTER_PORT'] = str(master_port)
     os.environ['RANK'] = str(rank)
@@ -185,7 +185,7 @@ def _run_case_worker(
         loss_value = train_gbs(model, tokens, targets, layouts, meshes).cpu()
 
         # TODO 通过 R3 选专家，更加严格的 Grad 检查。
-        gradients: dict[str, torch.Tensor] = {}
+        gradients: dict[str, torch.Tensor] | None = {} if rank == 0 else None
         replicate = (Replicate(),) if meshes.fsdp_mesh.ndim == 2 else ()
         for name, param in model.named_parameters():
             assert isinstance(param, DTensor), name
@@ -198,12 +198,10 @@ def _run_case_worker(
                 assert param.device_mesh == meshes.fsdp_mesh, name
                 assert param.placements == (*replicate, Shard(0)), name
 
-            grad = param.grad.detach()
-            if grad.placements == (Shard(0),):
-                local_grad = grad.to_local().cpu()
-            else:
-                local_grad = grad.full_tensor().chunk(world_size, dim=0)[rank].cpu()
-            gradients[name] = local_grad
+            full_grad = param.grad.detach().full_tensor()
+            if gradients is not None:
+                gradients[name] = full_grad.cpu()
+            del full_grad
 
         return loss_value, gradients
     finally:
@@ -228,8 +226,8 @@ def launch_case(
     ep_size: int,
     cp_size: int,
     master_port: int,
-) -> tuple[torch.Tensor, list[dict[str, torch.Tensor]]]:
-    """使用前 world_size 个 bundle 启动一组 Ray workers，等待完成后把 loss 和本地梯度拿回 driver。"""
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """使用前 world_size 个 bundle 启动一组 Ray workers，由 rank 0 返回 loss 和完整梯度。"""
     master_addr = get_bundle_node_ip(pg, bundle_indices[0])
     futures = [
         _run_case_worker.options(
@@ -254,7 +252,9 @@ def launch_case(
         for rank in range(world_size)
     ]
     results = ray.get(futures)
-    return results[0][0], [grads for _, grads in results]
+    loss, grads = results[0]
+    assert grads is not None
+    return loss, grads
 
 
 def compare_gradients(
@@ -262,36 +262,25 @@ def compare_gradients(
     ep_size: int,
     cp_size: int,
     ref_loss: torch.Tensor,
-    ref_grads: list[dict[str, torch.Tensor]],
+    ref_grads: dict[str, torch.Tensor],
     loss: torch.Tensor,
-    grads: list[dict[str, torch.Tensor]],
+    grads: dict[str, torch.Tensor],
 ) -> None:
-    """在 driver 本地直接逐 shard 对比 loss 和全模型梯度。"""
+    """在 driver 本地直接对比 loss 和完整参数梯度。"""
     torch.testing.assert_close(loss, ref_loss, atol=0, rtol=5e-3)
-
-    ref_world = len(ref_grads)
-    target_world = len(grads)
-    assert target_world % ref_world == 0
-    shards_per_ref = target_world // ref_world
+    assert set(ref_grads) == set(grads)
 
     gradient_squares = torch.zeros(3, dtype=torch.float64)
-    for ref_rank, expected_grads in enumerate(ref_grads):
-        start = ref_rank * shards_per_ref
-        target_parts = grads[start : start + shards_per_ref]
-        assert set(expected_grads) == set(target_parts[0])
-        for name, expected in expected_grads.items():
-            if shards_per_ref == 1:
-                actual = target_parts[0][name]
-            else:
-                actual = torch.cat([part[name] for part in target_parts], dim=0)
-            assert actual.shape == expected.shape, f'{name}: {actual.shape} vs {expected.shape}'
-            gradient_squares += torch.stack(
-                (
-                    (actual - expected).square().sum(),
-                    actual.square().sum(),
-                    expected.square().sum(),
-                )
+    for name, expected in ref_grads.items():
+        actual = grads[name]
+        assert actual.shape == expected.shape, f'{name}: {actual.shape} vs {expected.shape}'
+        gradient_squares += torch.stack(
+            (
+                (actual - expected).square().sum(),
+                actual.square().sum(),
+                expected.square().sum(),
             )
+        )
 
     difference_norm, actual_norm, expected_norm = gradient_squares.sqrt().tolist()
     norm_error = abs(actual_norm / expected_norm - 1)
