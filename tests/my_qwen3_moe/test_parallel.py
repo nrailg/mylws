@@ -39,7 +39,7 @@ def fake_data(
     num_units = seq_len // chunk_alignment
     max_docs = min(8, num_units)
     rng = random.Random(0)
-    doc_lengths: list[list[int]] = []
+    seg_lens: list[list[int]] = []
     for _ in range(gbs):
         num_docs = rng.randint(1, max_docs)
         cuts = sorted(rng.sample(range(1, num_units), num_docs - 1))
@@ -47,7 +47,7 @@ def fake_data(
             (end - start) * chunk_alignment
             for start, end in zip((0, *cuts), (*cuts, num_units), strict=True)
         ]
-        doc_lengths.append(sample_lengths)
+        seg_lens.append(sample_lengths)
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     sequence = make_input_ids(tokenizer, seq_len)
@@ -56,20 +56,20 @@ def fake_data(
     input_ids[:, 0] = sample_ids % tokenizer.vocab_size
     labels = F.pad(input_ids[:, 1:], (0, 1), value=-100)
     labels[sample_ids % 3 == 0, -2] = -100
-    for sample_id, sample_lengths in enumerate(doc_lengths):
+    for sample_id, sample_lengths in enumerate(seg_lens):
         for end in accumulate(sample_lengths):
             labels[sample_id, end - 1] = -100
     return (
         input_ids,
         labels,
-        doc_lengths,
+        seg_lens,
     )
 
 
 def chunk_data_for_cp(
     input_ids: torch.Tensor,
     labels: torch.Tensor,
-    doc_lengths: list[list[int]],
+    seg_lens: list[list[int]],  # [[seg_len1, seg_len2, ...], ...]
     mbs: int,
     meshes: ParaMeshes,
     rank: int,
@@ -81,9 +81,7 @@ def chunk_data_for_cp(
     sample_slice = slice(dp_rank, None, meshes.dp_size)
     cp_group = meshes.cp_mesh.get_group()
 
-    layouts = [
-        make_zigzag_layout(lengths, cp_group, device) for lengths in doc_lengths[sample_slice]
-    ]
+    layouts = [make_zigzag_layout(lengths, cp_group, device) for lengths in seg_lens[sample_slice]]
     mb_ids = torch.arange(len(layouts), device=device)[:, None]  # [num_mb, 1]
     idx = torch.stack([layout.token_indices for layout in layouts])  # [num_mb, seq_len // cp_size]
     tokens = input_ids[sample_slice].to(device)[mb_ids, idx].unsqueeze(1)
@@ -184,7 +182,6 @@ def _run_case_worker(
         model.zero_grad(set_to_none=True)
         loss_value = train_gbs(model, tokens, targets, layouts, meshes).cpu()
 
-        # TODO 通过 R3 选专家，更加严格的 Grad 检查。
         gradients: dict[str, torch.Tensor] | None = {} if rank == 0 else None
         replicate = (Replicate(),) if meshes.fsdp_mesh.ndim == 2 else ()
         for name, param in model.named_parameters():
@@ -270,6 +267,7 @@ def compare_gradients(
     torch.testing.assert_close(loss, ref_loss, atol=0, rtol=5e-3)
     assert set(ref_grads) == set(grads)
 
+    # TODO 通过 R3 选专家，更加严格的 Grad 检查。
     gradient_squares = torch.zeros(3, dtype=torch.float64)
     for name, expected in ref_grads.items():
         actual = grads[name]
