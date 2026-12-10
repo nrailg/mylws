@@ -8,6 +8,7 @@ cp_size=1 直接走原版 HF FA4，cp_size>1 走 zigzag Llama 3 FA4 CP，端到�
 import gc
 import math
 import os
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from transformers import Qwen3MoeForCausalLM
 
 from my_qwen3_moe.cp import chunk_data_for_cp
 from my_qwen3_moe.para import ParaMeshes, load_model_distributed, make_meshes
+from my_qwen3_moe.router_replay import router_capture_ctx, router_replay_ctx
 
 
 def _init_worker_dist(
@@ -70,31 +72,66 @@ def train_gbs(
     labels: torch.Tensor,
     position_ids: torch.Tensor | None,
     meshes: ParaMeshes,
-) -> torch.Tensor:
+    *,
+    capture_routing: bool = False,
+    replay_routing: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """按 gcore 的 SFT loss 对整个 global batch 的有效 target 归一化。"""
+    assert not (capture_routing and replay_routing is not None)
     global_n = labels.ne(-100).sum()
     dist.all_reduce(global_n)
     global_n.clamp_min_(1)
 
+    mbs, local_seq = input_ids.shape[1], input_ids.shape[2]
+    captured_mbs: list[torch.Tensor] = []
     batch_loss = torch.zeros((), device=input_ids.device)
-    for tokens, targets in zip(input_ids, labels, strict=True):
-        logits = model(
-            input_ids=tokens,
-            position_ids=position_ids,
-            use_cache=False,
-            output_router_logits=False,
-        ).logits
-        assert logits.dtype == torch.bfloat16
-        # gcore SFT 在 FP32 logits 上计算 CE。
-        loss = F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), reduction='sum')
-        loss = loss / global_n
-        del logits
-        scaled_loss = loss * meshes.dp_size * meshes.cp_size
-        scaled_loss.backward()
+    for mb, (tokens, targets) in enumerate(zip(input_ids, labels, strict=True)):
+        if replay_routing is None:
+            replay_ctx = nullcontext()
+        else:
+            top_k = replay_routing.size(-1)
+            mb_indices = [
+                replay_routing[mb, layer_idx].reshape(-1, top_k)
+                for layer_idx in range(replay_routing.size(1))
+            ]
+            replay_ctx = router_replay_ctx(model, mb_indices)
 
-        batch_loss += loss.detach()
+        # backward 的 activation checkpoint recompute 也需要保持同一份 replay indices。
+        with replay_ctx:
+            if capture_routing:
+                with capture_routing(model) as recorded:
+                    logits = model(
+                        input_ids=tokens,
+                        position_ids=position_ids,
+                        use_cache=False,
+                        output_router_logits=False,
+                    ).logits
+                assert all(r is not None for r in recorded)
+                captured_mbs.append(
+                    torch.stack(
+                        [r.to(device='cpu', dtype=torch.int16) for r in recorded if r is not None]
+                    ).view(len(recorded), mbs, local_seq, -1)
+                )
+            else:
+                logits = model(
+                    input_ids=tokens,
+                    position_ids=position_ids,
+                    use_cache=False,
+                    output_router_logits=False,
+                ).logits
+
+            # gcore SFT 在 fp32 logits 上计算 CE
+            assert logits.dtype == torch.bfloat16
+            loss = F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), reduction='sum')
+            loss = loss / global_n
+            del logits
+            scaled_loss = loss * meshes.dp_size * meshes.cp_size
+            scaled_loss.backward()
+            batch_loss += loss.detach()
+
     dist.all_reduce(batch_loss)
-    return batch_loss
+    recorded_routing = torch.stack(captured_mbs) if capture_routing else None
+    return batch_loss, recorded_routing
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -110,8 +147,10 @@ def _run_case_worker(
     cp_size: int,
     master_addr: str,
     master_port: int,
-) -> dict[str, Any] | None:
-    """在单卡 Ray worker 上跑一次 forward/backward，校验 HSDP replica 一致性并由 rank 0 回传 loss 和 grad norm。"""
+    capture_routing: bool,
+    ref_routing: torch.Tensor | None,
+) -> dict[str, Any]:
+    """在单卡 Ray worker 上跑一次 forward/backward，校验 HSDP replica 一致性并回传诊断信息。"""
     device = _init_worker_dist(rank, world_size, master_addr, master_port)
     model = None
     try:
@@ -134,12 +173,24 @@ def _run_case_worker(
             rank,
             device,
         )
+        replay_routing = None
+        if ref_routing is not None:
+            assert meshes.cp_size == 1, 'Router replay does not support cp_size > 1 yet'
+            replay_routing = ref_routing[rank]
 
         model.zero_grad(set_to_none=True)
-        loss_value = train_gbs(model, tokens, targets, position_ids, meshes).cpu()
+        loss_value, recorded_routing = train_gbs(
+            model,
+            tokens,
+            targets,
+            position_ids,
+            meshes,
+            capture_routing=capture_routing,
+            replay_routing=replay_routing,
+        )
+        loss_value = loss_value.cpu()
 
-        # TODO 通过 R3 选专家，更加严格的逐参数 grad norm 检查。
-        per_param_grad_norm: dict[str, float] | None = {} if rank == 0 else None
+        per_param_grad_norm: dict[str, float] = {}
         total_norm_sq = 0.0
         is_hsdp = meshes.fsdp_mesh.ndim == 2
         replicate = (Replicate(),) if is_hsdp else ()
@@ -168,18 +219,16 @@ def _run_case_worker(
                 _assert_replica_grads_match(name, grad.to_local(), replica_group)
 
             full_grad = grad.full_tensor()
-            if per_param_grad_norm is not None:
-                norm_sq = full_grad.float().square().sum().item()
-                total_norm_sq += norm_sq
-                per_param_grad_norm[name] = math.sqrt(norm_sq)
+            norm_sq = full_grad.float().square().sum().item()
+            total_norm_sq += norm_sq
+            per_param_grad_norm[name] = math.sqrt(norm_sq)
             del full_grad
 
-        if per_param_grad_norm is None:
-            return None
         return {
             'loss': loss_value.item(),
             'total_grad_norm': math.sqrt(total_norm_sq),
             'per_param_grad_norm': per_param_grad_norm,
+            'recorded_routing': recorded_routing,
         }
     finally:
         del model
@@ -202,8 +251,11 @@ def launch_case(
     ep_size: int,
     cp_size: int,
     master_port: int,
-) -> dict[str, Any]:
-    """使用前 world_size 个 bundle 启动一组 Ray workers，由 rank 0 返回 loss 和 grad norm。"""
+    *,
+    capture_routing: bool = False,
+    ref_routing_ref: ray.ObjectRef | None = None,
+) -> tuple[dict[str, Any], torch.Tensor | None]:
+    """使用前 world_size 个 bundle 启动一组 Ray workers，返回 rank 0 诊断信息和可选路由记录。"""
     master_addr = get_bundle_node_ip(pg, bundle_indices[0])
     futures = [
         _run_case_worker.options(
@@ -223,13 +275,17 @@ def launch_case(
             cp_size,
             master_addr,
             master_port,
+            capture_routing,
+            ref_routing_ref,
         )
         for rank in range(world_size)
     ]
     results = ray.get(futures)
     result = results[0]
-    assert result is not None
-    return result
+    recorded_routing = None
+    if capture_routing:
+        recorded_routing = torch.stack([r['recorded_routing'] for r in results])
+    return result, recorded_routing
 
 
 def compare_results(
@@ -356,7 +412,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
             flush=True,
         )
-        ref = launch_case(
+        ref, ref_routing = launch_case(
             pg,
             bundle_indices,
             checkpoint,
@@ -368,10 +424,14 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
             ep_size,
             case_cp_size,
             master_port,
+            capture_routing=True,
         )
+        assert ref_routing is not None
+        ref_routing_ref = ray.put(ref_routing)
         print(
             f'{setup} baseline loss={ref["loss"]:.6f}, '
-            f'total_grad_norm={ref["total_grad_norm"]:.6f}',
+            f'total_grad_norm={ref["total_grad_norm"]:.6f}, '
+            f'routing={tuple(ref_routing.shape)}',
             flush=True,
         )
 
@@ -383,7 +443,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
                 f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
                 flush=True,
             )
-            actual = launch_case(
+            actual, _ = launch_case(
                 pg,
                 bundle_indices,
                 checkpoint,
@@ -395,6 +455,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
                 ep_size,
                 case_cp_size,
                 master_port + idx,
+                ref_routing_ref=ref_routing_ref,
             )
             compare_results(setup, ep_size, case_cp_size, ref, actual)
             print(
