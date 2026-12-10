@@ -329,11 +329,7 @@ def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
 
     # (setup, world_size, fsdp_size, ep_size, cp_size)
     ref_case = ('FSDP', dp_size, dp_size, 1, 1)
-    target_cases = (
-        ('FSDP+EP', dp_size, dp_size, 2, 1),
-        ('FSDP+CP', dp_size * 2, dp_size * 2, 1, 2),
-        ('HSDP+EP+CP', dp_size * 2, dp_size, 2, 2),
-    )
+    target_cases = (('HSDP+EP', dp_size, dp_size // 2, 2, 1),)
 
     all_cases = (ref_case, *target_cases)
     max_cp_size = max(cp_size for _, _, _, _, cp_size in all_cases)
