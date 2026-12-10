@@ -24,25 +24,23 @@ if TYPE_CHECKING:
     from .para import ParaMeshes
 
 
-def chunk_data_for_cp(
+def chunk_data_for_dp_cp(
     input_ids: torch.Tensor,
     labels: torch.Tensor,
-    mbs: int,
     meshes: 'ParaMeshes',
     rank: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """按固定 DP rank 和当前 CP group 做 BSHD zigzag 切分（支持 mbs >= 1）。"""
-    seq_len = input_ids.size(1)
+    """按固定 DP rank 和当前 CP group 切分 BSHD 数据。"""
     dp_rank = rank // meshes.cp_size
     sample_slice = slice(dp_rank, None, meshes.dp_size)
-    tokens = input_ids[sample_slice].reshape(-1, mbs, seq_len).to(device)
-    targets = labels[sample_slice].reshape(-1, mbs, seq_len).to(device)
+    input_ids = input_ids[sample_slice].to(device)
+    labels = labels[sample_slice].to(device)
 
     if meshes.cp_size == 1:
         return (
-            tokens,  # [num_mb, mbs, seq_len]
-            targets,  # [num_mb, mbs, seq_len]
+            input_ids,  # [gbs // dp_size, seq_len]
+            labels,  # [gbs // dp_size, seq_len]
             None,
         )
     raise NotImplementedError('CP data chunking is not implemented yet. Use cp_size=1 for now.')
