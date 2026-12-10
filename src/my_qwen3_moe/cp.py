@@ -7,10 +7,6 @@ from typing import TYPE_CHECKING, Unpack
 
 import torch
 import torch.distributed as dist
-from flash_attn.cute.interface import (
-    _flash_attn_bwd,  # type: ignore
-    _flash_attn_fwd,  # type: ignore
-)
 from torch.distributed.device_mesh import DeviceMesh
 from transformers.models.qwen3_moe.modeling_qwen3_moe import (
     Cache,

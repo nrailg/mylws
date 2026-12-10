@@ -86,7 +86,7 @@ def load_model_distributed(
         model = AutoModelForCausalLM.from_config(
             config,
             dtype=torch.float32,
-            attn_implementation='flash_attention_4',
+            attn_implementation='sdpa',
             experts_implementation='grouped_mm',
         )
     patch_attn(model, meshes.cp_mesh)
