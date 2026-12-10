@@ -55,7 +55,7 @@ mpi_run bash -c '
 '
 
 export RAY_ADDRESS="${RAY_HEAD_IP}:${RAY_PORT}"
-python3 -m pytest -s "$test_dir/test_parallel.py::test_qwen3_moe_para" \
+python3 -m pytest -s "$test_dir/test_para.py::test_qwen3_moe_para" \
     --checkpoint "$checkpoint" \
     --seq-len "$SEQ_LEN" \
     --master-port "$MASTER_PORT" \
