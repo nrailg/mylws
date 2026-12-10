@@ -1,6 +1,6 @@
 """用 Ray + pytest 对照 30B Qwen3 MoE 的 BSHD 并行布局（FSDP / EP / CP / HSDP）。
 
-cp_size=1 直接走原版 HF FA4，cp_size>1 走 zigzag FA4 CP，端到端校验 loss 和逐参数梯度。
+cp_size=1 直接走原版 HF FA4，cp_size>1 走 zigzag Llama 3 FA4 CP，端到端校验 loss 和逐参数梯度。
 两节点 16 卡用 test_parallel.sh 拉起 Ray 集群后运行：
     ./tests/my_qwen3_moe/test_parallel.sh /path/to/Qwen3-30B-A3B
 """
