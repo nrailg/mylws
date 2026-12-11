@@ -1,37 +1,33 @@
 """Synthetic token data for Qwen3 MoE parallel parity tests."""
 
+from itertools import pairwise
+from random import Random
+
 import torch
 import torch.nn.functional as F
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
-
-TEXT = 'Purple staplers orbit a soggy pancake. Beep wobble 47, socks go sideways.\n'
-
-
-def make_input_ids(tokenizer: PreTrainedTokenizerBase, seq_len: int) -> torch.Tensor:
-    token_ids = torch.tensor(tokenizer.encode(TEXT, add_special_tokens=False), dtype=torch.long)
-    repeats = (seq_len + token_ids.numel() - 1) // token_ids.numel()
-    return token_ids.repeat(repeats)[:seq_len].unsqueeze(0)
+from transformers import Qwen3MoeConfig
 
 
 def fake_data(
     checkpoint: str,
     seq_len: int,
-    num_samples: int,
-    cp_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """构造全局 BSHD fake data（每条样本单条序列，长度对齐到 2 * cp_size）。"""
-    chunk_alignment = 2 * cp_size
-    assert seq_len > 0 and seq_len % chunk_alignment == 0, (
-        'seq_len must be a positive multiple of 2 * cp_size'
-    )
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
-    sequence = make_input_ids(tokenizer, seq_len)
-    sample_ids = torch.arange(num_samples)
-    input_ids = torch.cat([sequence.roll(sample, dims=-1) for sample in range(num_samples)])
-    input_ids[:, 0] = sample_ids % tokenizer.vocab_size
+    num_packs: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, ...]]]:
+    """生成等长的 THD packs，各 pack 随机切成 1 到 3 条序列。"""
+    assert seq_len >= 3 and num_packs > 0
+    vocab_size = Qwen3MoeConfig.from_pretrained(checkpoint, local_files_only=True).vocab_size
+    generator = torch.Generator().manual_seed(0)
+    input_ids = torch.randint(vocab_size, (num_packs, seq_len), generator=generator)
     labels = F.pad(input_ids[:, 1:], (0, 1), value=-100)
-    labels[sample_ids % 3 == 0, -2] = -100
-    return (
-        input_ids,  # [num_samples, seq_len]
-        labels,  # [num_samples, seq_len]
-    )
+
+    rng = Random(0)
+    packed_seq_lengths = []
+    for pack in range(num_packs):
+        num_docs = rng.randint(1, 3)
+        cuts = sorted(rng.sample(range(1, seq_len), num_docs - 1))
+        boundaries = [0, *cuts, seq_len]
+        packed_seq_lengths.append(tuple(end - start for start, end in pairwise(boundaries)))
+        # CE 使用已 shift 的 targets，屏蔽跨序列边界的 target。
+        labels[pack, [cut - 1 for cut in cuts]] = -100
+
+    return input_ids, labels, packed_seq_lengths

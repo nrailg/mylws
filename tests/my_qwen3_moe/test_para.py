@@ -1,10 +1,8 @@
-"""用 Ray + pytest 对照 30B Qwen3 MoE 的 BSHD 并行布局（FSDP / HSDP / EP）。
+"""用 Ray + pytest 对照 30B Qwen3 MoE 的 THD 并行布局（FSDP / HSDP / EP）。
 
-各布局均使用 HF SDPA，端到端校验 logits、loss 和 grad norm。
-用 test_para.sh 拉起两节点 Ray 集群并运行 4096-token 测试：
+各布局均使用 transformers==5.5.4 的 FlashAttention 2 varlen，校验 logits、loss 和 grad norm。
+用 test_para.sh 拉起两节点 16 卡 Ray 集群，每个 rank 处理一个 4096-token pack：
     bash tests/my_qwen3_moe/test_para.sh /path/to/Qwen3-30B-A3B
-
-两节点 16 卡的 4096-token 测试已在 transformers==5.5.4 上通过。
 """
 
 import gc
@@ -82,7 +80,9 @@ def train_batch(
     model: Qwen3MoeForCausalLM,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
-    position_ids: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
     meshes: ParaMeshes,
     *,
     capture_routing: bool = False,
@@ -111,6 +111,10 @@ def train_batch(
             logits = model(
                 input_ids=input_ids,
                 position_ids=position_ids,
+                cu_seq_lens_q=cu_seqlens,
+                cu_seq_lens_k=cu_seqlens,
+                max_length_q=max_seqlen,
+                max_length_k=max_seqlen,
                 use_cache=False,
                 output_router_logits=False,
             ).logits
@@ -150,6 +154,7 @@ def _run_case_worker(
     checkpoint: str,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
+    packed_seq_lengths: list[tuple[int, ...]],
     rank: int,
     world_size: int,
     fsdp_size: int,
@@ -176,9 +181,10 @@ def _run_case_worker(
             assert meshes.ep_mesh is None and meshes.fsdp_wo_ep_mesh is None
 
         model = load_model_distributed(checkpoint, device, meshes)
-        tokens, targets, position_ids = chunk_data_for_dp_cp(
+        tokens, targets, position_ids, cu_seqlens, max_seqlen = chunk_data_for_dp_cp(
             input_ids,
             labels,
+            packed_seq_lengths,
             meshes,
             rank,
             device,
@@ -193,6 +199,8 @@ def _run_case_worker(
             tokens,
             targets,
             position_ids,
+            cu_seqlens,
+            max_seqlen,
             meshes,
             capture_routing=capture_routing,
             replay_routing=replay_routing,
@@ -256,6 +264,7 @@ def launch_case(
     checkpoint: str,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
+    packed_seq_lengths: list[tuple[int, ...]],
     world_size: int,
     fsdp_size: int,
     ep_size: int,
@@ -278,6 +287,7 @@ def launch_case(
             checkpoint,
             input_ids,
             labels,
+            packed_seq_lengths,
             rank,
             world_size,
             fsdp_size,
@@ -442,7 +452,7 @@ def compare_results(
     ],
 )
 def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> None:
-    """对照 FSDP baseline，校验当前并行布局的 logits、loss 和 grad norm。"""
+    """用同一份 THD batch 对照 FSDP baseline，校验 logits、loss 和 grad norm。"""
     checkpoint = pytestconfig.getoption('--checkpoint')
     if checkpoint is None:
         pytest.skip('Pass --checkpoint to run the 30B Qwen3 MoE parallel parity test')
@@ -471,21 +481,21 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
             f'Need at least {dp_size} GPUs in Ray cluster, got {total_gpus}'
         )
         pg, bundle_indices = create_placement_group(dp_size)
-        # FIXME: num_samples=dp_size 其实不对
-        input_ids, labels = fake_data(checkpoint, seq_len, num_samples=dp_size, cp_size=cp_size)
+        input_ids, labels, packed_seq_lengths = fake_data(checkpoint, seq_len, num_packs=dp_size)
         launch_kwargs = {
             'pg': pg,
             'bundle_indices': bundle_indices,
             'checkpoint': checkpoint,
             'input_ids': input_ids,
             'labels': labels,
+            'packed_seq_lengths': packed_seq_lengths,
             'world_size': dp_size,
             'cp_size': cp_size,
         }
 
         print(
-            f'Running FSDP baseline (BF16 SDPA, DP={dp_size}, CP={cp_size}, '
-            f'SEQ_LEN={seq_len}, one sample per DP rank)',
+            f'Running FSDP baseline (BF16 FlashAttention 2 THD, DP={dp_size}, CP={cp_size}, '
+            f'packed sequence lengths={packed_seq_lengths})',
             flush=True,
         )
         ref, ref_routing, ref_logits = launch_case(
