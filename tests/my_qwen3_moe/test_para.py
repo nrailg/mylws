@@ -1,7 +1,7 @@
-"""用 Ray + pytest 对照 30B Qwen3 MoE 的 THD 并行布局（FSDP / HSDP / EP）。
+"""用 Ray + pytest 对照 30B Qwen3 MoE 的 THD 并行布局（FSDP / HSDP / EP / CP）。
 
 各布局均使用 transformers==5.5.4 的 FlashAttention 2 varlen，校验 logits、loss 和 grad norm。
-用 test_para.sh 拉起两节点 16 卡 Ray 集群，每个 rank 处理一个 4096-token pack：
+用 test_para.sh 拉起两节点 16 卡 Ray 集群，每个 DP rank 对应一个 4096-token pack：
     bash tests/my_qwen3_moe/test_para.sh /path/to/Qwen3-30B-A3B
 """
 
@@ -96,7 +96,7 @@ def train_batch(
     global_n.clamp_min_(1)
 
     replay_ctx = (
-        router_replay_ctx(model, replay_routing.unbind())
+        router_replay_ctx(model, replay_routing.unbind(), cp_mesh=meshes.cp_mesh)
         if replay_routing is not None
         else nullcontext()
     )
@@ -189,10 +189,10 @@ def _run_case_worker(
             rank,
             device,
         )
-        replay_routing = None
-        if ref_routing is not None:
-            assert meshes.cp_size == 1, 'Router replay does not support cp_size > 1 yet'
-            replay_routing = ref_routing[rank]
+
+        # baseline logits 对应完整 DP pack，沿 token 轴取出本地 CP shard。
+        if ref_logits is not None:
+            ref_logits = ref_logits.chunk(cp_size, dim=1)[rank % cp_size]
 
         loss_value, recorded_routing, captured_logits, logits_mismatches = train_batch(
             model,
@@ -203,7 +203,7 @@ def _run_case_worker(
             max_seqlen,
             meshes,
             capture_routing=capture_routing,
-            replay_routing=replay_routing,
+            replay_routing=ref_routing,
             ref_logits=ref_logits,
         )
         loss_value = loss_value.cpu()
@@ -296,12 +296,12 @@ def launch_case(
             master_addr,
             master_port,
             capture_routing,
-            ref_routing,
-            ref_logits[rank] if ref_logits is not None else None,
+            ref_routing[rank // cp_size] if ref_routing is not None else None,
+            ref_logits[rank // cp_size] if ref_logits is not None else None,
         )
         for rank in range(world_size)
     ]
-    # 各 rank 的 reference logits 直接交给对应 worker，driver 只取诊断信息。
+    # reference logits 按 DP pack 直接交给对应 worker，driver 只取诊断信息。
     result_refs, logits_refs = zip(*futures, strict=True)
     results = ray.get(list(result_refs))
     result = results[0]
@@ -405,6 +405,7 @@ def compare_results(
                 'dp_size': 16,
                 'dp_replicate': 1,
                 'ep_size': 2,
+                'cp_size': 1,
                 'seq_len': 4096,
             },
             id='fsdp-ep2',
@@ -415,6 +416,7 @@ def compare_results(
                 'dp_size': 16,
                 'dp_replicate': 2,
                 'ep_size': 1,
+                'cp_size': 1,
                 'seq_len': 4096,
             },
             id='hsdp',
@@ -425,6 +427,7 @@ def compare_results(
                 'dp_size': 16,
                 'dp_replicate': 1,
                 'ep_size': 4,
+                'cp_size': 1,
                 'seq_len': 4096,
             },
             id='fsdp-ep4',
@@ -435,6 +438,7 @@ def compare_results(
                 'dp_size': 16,
                 'dp_replicate': 2,
                 'ep_size': 2,
+                'cp_size': 1,
                 'seq_len': 4096,
             },
             id='hsdp-ep2',
@@ -445,9 +449,21 @@ def compare_results(
                 'dp_size': 16,
                 'dp_replicate': 2,
                 'ep_size': 4,
+                'cp_size': 1,
                 'seq_len': 4096,
             },
             id='hsdp-ep4',
+        ),
+        pytest.param(
+            {
+                'setup': 'HSDP+EP+CP',
+                'dp_size': 8,
+                'dp_replicate': 2,
+                'ep_size': 2,
+                'cp_size': 2,
+                'seq_len': 4096,
+            },
+            id='hsdp-ep2-cp2',
         ),
     ],
 )
@@ -462,13 +478,18 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
     dp_replicate = case['dp_replicate']
     ep_size = case['ep_size']
     seq_len = case['seq_len']
-    cp_size = 1
+    cp_size = case['cp_size']
     master_port = pytestconfig.getoption('--master-port')
 
     assert dp_size > 0, 'dp_size must be positive'
-    assert dp_replicate > 0 and dp_size % dp_replicate == 0, 'dp_replicate must divide dp_size'
-    fsdp_size = dp_size // dp_replicate
+    assert cp_size > 0 and seq_len % cp_size == 0, 'cp_size must divide seq_len'
+    world_size = dp_size * cp_size
+    assert dp_replicate > 0 and world_size % dp_replicate == 0, (
+        'dp_replicate must divide world_size'
+    )
+    fsdp_size = world_size // dp_replicate
     assert ep_size > 0 and fsdp_size % ep_size == 0, 'ep_size must divide fsdp_size'
+    assert fsdp_size % cp_size == 0, 'cp_size must divide fsdp_size'
 
     ray.init(
         address='auto',
@@ -476,11 +497,11 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
     )
     pg = None
     try:
-        total_gpus = wait_for_gpus(dp_size)
-        assert total_gpus >= dp_size, (
-            f'Need at least {dp_size} GPUs in Ray cluster, got {total_gpus}'
+        total_gpus = wait_for_gpus(world_size)
+        assert total_gpus >= world_size, (
+            f'Need at least {world_size} GPUs in Ray cluster, got {total_gpus}'
         )
-        pg, bundle_indices = create_placement_group(dp_size)
+        pg, bundle_indices = create_placement_group(world_size)
         input_ids, labels, packed_seq_lengths = fake_data(checkpoint, seq_len, num_packs=dp_size)
         launch_kwargs = {
             'pg': pg,
@@ -489,19 +510,19 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
             'input_ids': input_ids,
             'labels': labels,
             'packed_seq_lengths': packed_seq_lengths,
-            'world_size': dp_size,
-            'cp_size': cp_size,
         }
 
         print(
-            f'Running FSDP baseline (BF16 FlashAttention 2 THD, DP={dp_size}, CP={cp_size}, '
+            f'Running FSDP baseline (BF16 FlashAttention 2 THD, DP={dp_size}, CP=1, '
             f'packed sequence lengths={packed_seq_lengths})',
             flush=True,
         )
         ref, ref_routing, ref_logits = launch_case(
             **launch_kwargs,
+            world_size=dp_size,
             fsdp_size=dp_size,
             ep_size=1,
+            cp_size=1,
             master_port=master_port,
             capture_routing=True,
         )
@@ -513,11 +534,13 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
             flush=True,
         )
 
-        print(f'Checking {setup} (FSDP={fsdp_size}, EP={ep_size})', flush=True)
+        print(f'Checking {setup} (FSDP={fsdp_size}, EP={ep_size}, CP={cp_size})', flush=True)
         actual, _, _ = launch_case(
             **launch_kwargs,
+            world_size=world_size,
             fsdp_size=fsdp_size,
             ep_size=ep_size,
+            cp_size=cp_size,
             master_port=master_port + 1,
             ref_routing=ref_routing,
             ref_logits=ref_logits,

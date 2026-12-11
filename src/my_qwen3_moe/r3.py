@@ -1,14 +1,17 @@
-"""Router replay (R3) utilities for Qwen3 MoE parity testing."""
+"""Router replay (R3) utilities for Qwen3 MoE."""
 
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from functools import partial
 from types import MethodType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeTopKRouter
+
+if TYPE_CHECKING:
+    from torch.distributed.device_mesh import DeviceMesh
 
 
 def _iter_routers(model: nn.Module) -> list[Qwen3MoeTopKRouter]:
@@ -69,17 +72,28 @@ def router_capture_ctx(
 def router_replay_ctx(
     model: nn.Module,
     per_layer_indices: Sequence[torch.Tensor],
+    *,
+    cp_mesh: 'DeviceMesh | None' = None,
 ) -> Generator[None, None, None]:
-    """作用域内启用 Router Replay：进入时 patch 各层 gate.forward，退出时恢复。"""
+    """作用域内启用 Router Replay。
+
+    传入 cp_mesh 时，从每层的完整 pack indices 取本地连续 token shard。
+    """
     routers = _iter_routers(model)
     assert routers, 'No Qwen3MoeTopKRouter found in model'
     assert len(routers) == len(per_layer_indices), (
         f'Expected {len(routers)} index tensors (one per MoE layer), got {len(per_layer_indices)}'
     )
+    cp_size = cp_mesh.size() if cp_mesh is not None else 1
+    cp_rank = cp_mesh.get_local_rank() if cp_mesh is not None else 0
 
     saved: list[tuple[Qwen3MoeTopKRouter, bool, Any]] = []
     try:
         for router, idx in zip(routers, per_layer_indices, strict=True):
+            if cp_size > 1:
+                assert idx.ndim == 2, 'Expected [tokens, top_k] router indices per layer'
+                assert idx.size(0) % cp_size == 0, 'Token count must be divisible by CP size'
+                idx = idx.chunk(cp_size, dim=0)[cp_rank]
             had_custom = 'forward' in router.__dict__
             prev_forward = router.__dict__.get('forward')
             orig_forward = router.forward
