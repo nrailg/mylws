@@ -181,6 +181,10 @@ def _run_case_worker(
             assert meshes.ep_mesh is None and meshes.fsdp_wo_ep_mesh is None
 
         model = load_model_distributed(checkpoint, device, meshes)
+        # CP 暂不支持 router aux loss。按 HF 的口径在 CP group 上汇总有效 token 数和
+        # 各 top-k slot 的 expert 选中次数，对每个 expert 的概率和做可微 all-reduce。
+        # 用完整 pack 的统计量计算 aux loss，每个 CP group 只计入一次。
+        model.router_aux_loss_coef = 0.0
         tokens, targets, position_ids, cu_seqlens, max_seqlen = chunk_data_for_dp_cp(
             input_ids,
             labels,
