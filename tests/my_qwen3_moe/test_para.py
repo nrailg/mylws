@@ -27,7 +27,7 @@ from transformers import Qwen3MoeForCausalLM
 
 from my_qwen3_moe.cp import chunk_data_for_dp_cp
 from my_qwen3_moe.para import ParaMeshes, load_model_distributed, make_meshes
-from my_qwen3_moe.router_replay import router_capture_ctx, router_replay_ctx
+from my_qwen3_moe.r3 import router_capture_ctx, router_replay_ctx
 
 LOGITS_RTOL = 0.02
 LOGITS_ATOL = 0.05
