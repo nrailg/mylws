@@ -1,10 +1,11 @@
-"""比较单机 2、4、8 卡上 BF16 all-to-all 的 Copy Engine 和 NCCL 路径。"""
+"""比较单机 2、4、8 卡上 BF16 all-to-all 的默认 NCCL、手写 CE 和 Zero-CTA。"""
 
 import argparse
 import ctypes
 import json
 import os
 import statistics
+import traceback
 
 import torch
 import torch.distributed as dist
@@ -13,7 +14,7 @@ import torch.distributed._symmetric_memory as symm_mem
 WIDTH = 4096
 SIZES = (1024, 4096, 8192, 32768, 65536, 524288)
 WINDOWS = 7
-TABLE_ROW = '{:>9}  {:>9}  {:>11}  {:>11}  {:>9}  {:>6}  {:>5}'
+TABLE_ROW = '{:>9}  {:>9}  {:>11}  {:>13}  {:>9}  {:>8}  {:>5}'
 
 
 def driver_memcpy():
@@ -29,13 +30,10 @@ def driver_memcpy():
     return copy
 
 
-def benchmark(rows, rank, world_size, device, copy):
-    """核对一次 all-to-all 输出，再计时同一 shape 的两条路径。"""
-    send = torch.empty((world_size, rows // world_size, WIDTH), dtype=torch.bfloat16, device=device)
-    generator = torch.Generator(device=device).manual_seed(4096 + rank)
-    for slab in send:
-        slab.normal_(generator=generator)
-    nccl_recv = torch.empty_like(send)
+def prepare_manual_ce(send, rank, copy):
+    """映射对端 recv buffer，准备手写 CE 的直接 copy。"""
+    world_size = send.size(0)
+    device = send.device
     ce_recv = symm_mem._SymmetricMemory.empty_strided_p2p(
         send.shape, send.stride(), send.dtype, device
     )
@@ -44,8 +42,7 @@ def benchmark(rows, rank, world_size, device, copy):
     if mem is None or int(mem.buffer_ptrs[rank]) != ce_recv.data_ptr():
         raise RuntimeError('expected a base CUDA symmetric-memory allocation')
     stream = torch.cuda.current_stream(device)
-    nbytes = send.numel() * send.element_size()
-    slab_bytes = nbytes // world_size
+    slab_bytes = send.numel() * send.element_size() // world_size
     send_base = send.data_ptr()
     recv_bases = tuple(map(int, mem.buffer_ptrs))
     peers = ((rank + step) % world_size for step in range(1, world_size))
@@ -66,24 +63,60 @@ def benchmark(rows, rank, world_size, device, copy):
         self_dst.copy_(self_src)
         mem.barrier()
 
+    return ce_recv, ce
+
+
+def benchmark(rows, device, copy, zero_group, check_only):
+    """逐元素比较 CE 和默认 NCCL 的输出，再交替计时。"""
+    world = dist.group.WORLD
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    send = torch.empty((world_size, rows // world_size, WIDTH), dtype=torch.bfloat16, device=device)
+    generator = torch.Generator(device=device).manual_seed(4096 + rank)
+    for slab in send:
+        slab.normal_(generator=generator)
+    nccl_recv = torch.empty_like(send)
+
+    if zero_group is None:
+        path = 'ce'
+        ce_recv, ce = prepare_manual_ce(send, rank, copy)
+    else:
+        path = 'zero_cta'
+        zero_send = symm_mem.empty(send.shape, dtype=send.dtype, device=device)
+        ce_recv = symm_mem.empty(send.shape, dtype=send.dtype, device=device)
+        send_window = symm_mem.rendezvous(zero_send, group=zero_group)
+        recv_window = symm_mem.rendezvous(ce_recv, group=zero_group)
+        assert send_window is not None and recv_window is not None
+        zero_send.copy_(send)
+
+        def ce():
+            dist.all_to_all_single(ce_recv, zero_send, group=zero_group, async_op=True).wait()
+
     def nccl():
-        dist.all_to_all_single(nccl_recv, send, group=world)
+        if zero_group is None:
+            dist.all_to_all_single(nccl_recv, send, group=world)
+        else:
+            dist.all_to_all_single(nccl_recv, send, group=world, async_op=True).wait()
 
     def sync_ranks():
         dist.barrier(group=world, device_ids=[device.index])
 
+    exchanges = {'nccl': nccl, path: ce}
     sync_ranks()
-    ce()
-    nccl()
+    for exchange in exchanges.values():
+        exchange()
     exact = all(torch.equal(actual, expected) for actual, expected in zip(ce_recv, nccl_recv))
     ok = torch.tensor(int(exact), device=device)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN)
     if not ok.item():
         raise AssertionError(f'output mismatch for S={rows}')
+    if check_only:
+        return {'S_per_rank': rows, 'exact': True} if rank == 0 else None
 
+    stream = torch.cuda.current_stream(device)
     iterations = min(100, max(3, 262144 // rows))
     warmup = min(12, iterations)
-    for exchange in (nccl, ce):
+    for exchange in exchanges.values():
         sync_ranks()
         for _ in range(warmup):
             exchange()
@@ -95,11 +128,11 @@ def benchmark(rows, rank, world_size, device, copy):
     end.record(stream)
     end.synchronize()
     times = torch.empty((), dtype=torch.float64, device=device)
-    samples = {'ce': [], 'nccl': []}
+    samples = {name: [] for name in exchanges}
     for window in range(WINDOWS):
-        order = ('nccl', 'ce') if window % 2 == 0 else ('ce', 'nccl')
+        order = exchanges if window % 2 == 0 else reversed(exchanges)
         for name in order:
-            exchange = ce if name == 'ce' else nccl
+            exchange = exchanges[name]
             sync_ranks()
             start.record(stream)
             for _ in range(iterations):
@@ -112,20 +145,21 @@ def benchmark(rows, rank, world_size, device, copy):
 
     sync_ranks()
     if rank == 0:
+        nbytes = send.numel() * send.element_size()
         return {
             'world_size': world_size,
             'S_per_rank': rows,
             'local_shape': [1, rows, WIDTH],
             'dtype': str(send.dtype),
             'bytes_per_rank': nbytes,
-            'bytes_per_peer': slab_bytes,
+            'bytes_per_peer': nbytes // world_size,
             'iterations_per_window': iterations,
             'warmup_iterations': warmup,
-            'first_window_order': ['nccl', 'ce'],
+            'first_window_order': list(exchanges),
             'nccl_us_samples': samples['nccl'],
-            'ce_us_samples': samples['ce'],
+            f'{path}_us_samples': samples[path],
             'nccl_median_us': statistics.median(samples['nccl']),
-            'ce_median_us': statistics.median(samples['ce']),
+            f'{path}_median_us': statistics.median(samples[path]),
             'exact': True,
             'device': torch.cuda.get_device_name(device),
             'torch': torch.__version__,
@@ -135,14 +169,14 @@ def benchmark(rows, rank, world_size, device, copy):
     return None
 
 
-def format_result(result):
+def format_result(result, path, label):
     """格式化单个序列长度的时延、加速比和校验结果。"""
     nccl_us = result['nccl_median_us']
-    ce_us = result['ce_median_us']
+    ce_us = result[f'{path}_median_us']
     speedup = nccl_us / ce_us
     faster = 'Tie'
     if ce_us < nccl_us:
-        faster = 'CE'
+        faster = label
     elif nccl_us < ce_us:
         faster = 'NCCL'
 
@@ -161,6 +195,8 @@ def main():
     """启动单机 benchmark 并逐档测试每个 rank 的输入长度。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sizes', nargs='+', type=int, default=SIZES)
+    parser.add_argument('--zero-cta', action='store_true', help='用 NCCL Zero-CTA 作为 CE 对照')
+    parser.add_argument('--check-only', action='store_true', help='校验一次 all-to-all 输出并退出')
     parser.add_argument(
         '--json', action='store_true', help='以 JSON Lines 输出原始计时样本和环境信息'
     )
@@ -170,6 +206,8 @@ def main():
         parser.error('launch on one node with torchrun --standalone and 2, 4, or 8 ranks')
     if any(s <= 0 or s % world_size for s in args.sizes):
         parser.error('--sizes must be positive multiples of WORLD_SIZE')
+    if args.zero_cta and 'NCCL_CTA_POLICY' in os.environ:
+        parser.error('unset NCCL_CTA_POLICY so the two communicators can use different policies')
     local_rank = int(os.environ['LOCAL_RANK'])
     torch.cuda.set_device(local_rank)
     device = torch.device('cuda', local_rank)
@@ -179,28 +217,62 @@ def main():
         if peer != local_rank
     ):
         raise RuntimeError('the selected devices must have CUDA peer access to each other')
-    assert symm_mem.get_backend(device) == 'CUDA'
-    copy = driver_memcpy()
+    if args.zero_cta:
+        nccl = dist.ProcessGroupNCCL
+        assert nccl.get_build_nccl_version() >= (2, 28, 0), (
+            'Zero-CTA requires NCCL 2.28+ at build time'
+        )
+        assert nccl.get_runtime_nccl_version() >= (2, 28, 0), (
+            'Zero-CTA requires NCCL 2.28+ at runtime'
+        )
+        symm_mem.set_backend('NCCL')
+        copy = None
+        path, label = 'zero_cta', 'Zero-CTA'
+    else:
+        assert symm_mem.get_backend(device) == 'CUDA'
+        copy = driver_memcpy()
+        path, label = 'ce', 'CE'
+
     dist.init_process_group('nccl', device_id=device)
+    zero_group = None
     try:
+        if args.zero_cta:
+            # 单独配置 Zero-CTA，保留 WORLD 的默认 NCCL 路径作为对照。
+            options = nccl.Options()
+            options.config.cta_policy = nccl.NCCL_CTA_POLICY_ZERO
+            zero_group = dist.new_group(backend='nccl', device_id=device, pg_options=options)
+
         rank = dist.get_rank()
-        if rank == 0 and not args.json:
+        if rank == 0 and not args.json and not args.check_only:
             device_name = torch.cuda.get_device_name(device)
             print(
                 f'\nAll-to-all  |  {world_size} × {device_name}  |  BF16 [1, S, {WIDTH}] per rank\n'
             )
             header = TABLE_ROW.format(
-                'S/rank', 'MiB/rank', 'NCCL (µs)', 'CE (µs)', 'NCCL / CE', 'Faster', 'Check'
+                'S/rank', 'MiB/rank', 'NCCL (µs)', f'{label} (µs)', 'NCCL / CE', 'Faster', 'Check'
             )
             print(header)
             print('-' * len(header), flush=True)
 
         for rows in args.sizes:
-            result = benchmark(rows, rank, world_size, device, copy)
-            if result is not None:
-                line = json.dumps(result) if args.json else format_result(result)
-                print(line, flush=True)
+            result = benchmark(rows, device, copy, zero_group, args.check_only)
+            if result is None:
+                continue
+            if args.json:
+                line = json.dumps(result)
+            elif args.check_only:
+                line = f'{label}  S/rank={rows:,}  PASS'
+            else:
+                line = format_result(result, path, label)
+            print(line, flush=True)
+    except Exception as error:
+        if zero_group is not None:
+            # traceback 可能持有 NCCL window，在 communicator 销毁前释放这些引用。
+            traceback.clear_frames(error.__traceback__)
+        raise
     finally:
+        if zero_group is not None:
+            dist.destroy_process_group(zero_group)
         dist.destroy_process_group()
 
 
