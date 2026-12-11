@@ -131,6 +131,7 @@ def patch_attn(model: 'Qwen3MoeForCausalLM', cp_mesh: 'DeviceMesh') -> None:
 
     assert model.config.num_attention_heads % cp_size == 0
     assert model.config.num_key_value_heads % cp_size == 0, 'CP must divide the number of KV heads'
+    assert model.model.rotary_emb.rope_type == 'default', 'CP only supports default RoPE'
     cp_group = cp_mesh.get_group()
     for layer in model.model.layers:
         layer.self_attn.cp_group = cp_group
