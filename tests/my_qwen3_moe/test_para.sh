@@ -10,7 +10,7 @@ export PYTHONPATH="$test_dir/../../src${PYTHONPATH:+:$PYTHONPATH}"
 export LIBRARY_PATH="${LIBRARY_PATH:-}" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 export RAY_HEAD_IP="${RAY_HEAD_IP:-${MASTER_ADDR:-${__HOST_IP__:?Set RAY_HEAD_IP or MASTER_ADDR}}}"
 export RAY_PORT="${RAY_PORT:-6379}"
-export MASTER_PORT="${MASTER_PORT:-29500}" SEQ_LEN="${SEQ_LEN:-32}"
+export MASTER_PORT="${MASTER_PORT:-29500}"
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-bond1}"
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 export RAY_DEDUP_LOGS="${RAY_DEDUP_LOGS:-0}"
@@ -57,6 +57,5 @@ mpi_run bash -c '
 export RAY_ADDRESS="${RAY_HEAD_IP}:${RAY_PORT}"
 python3 -m pytest -s "$test_dir/test_para.py::test_qwen3_moe_para" \
     --checkpoint "$checkpoint" \
-    --seq-len "$SEQ_LEN" \
     --master-port "$MASTER_PORT" \
     "$@"

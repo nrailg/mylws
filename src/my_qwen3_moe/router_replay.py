@@ -7,7 +7,6 @@ from types import MethodType
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeTopKRouter
 
@@ -24,19 +23,18 @@ def _replay_router_forward(
     orig_forward: Any,
     target_topk_idx: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """沿用原 router 的 logits 和 score dtype，将 top-k 专家固定为 target_topk_idx。"""
-    router_logits, orig_scores, _ = orig_forward(hidden_states)
-    indices = target_topk_idx.to(device=router_logits.device, dtype=torch.long)
-    assert indices.shape == (router_logits.size(0), self.top_k), (
-        f'Expected replay indices shape {(router_logits.size(0), self.top_k)}, '
+    """沿用原 router 的 softmax probabilities，将 top-k 专家固定为 target_topk_idx。"""
+    router_probs, orig_scores, _ = orig_forward(hidden_states)
+    indices = target_topk_idx.to(device=router_probs.device, dtype=torch.long)
+    assert indices.shape == (router_probs.size(0), self.top_k), (
+        f'Expected replay indices shape {(router_probs.size(0), self.top_k)}, '
         f'got {tuple(indices.shape)}'
     )
-    router_probs = F.softmax(router_logits, dtype=torch.float32, dim=-1)
     router_top_value = router_probs.gather(1, indices)
     if self.norm_topk_prob:
         router_top_value = router_top_value / router_top_value.sum(dim=-1, keepdim=True)
     router_scores = router_top_value.to(orig_scores.dtype)
-    return router_logits, router_scores, indices
+    return router_probs, router_scores, indices
 
 
 @contextmanager
@@ -53,7 +51,7 @@ def router_capture_ctx(
 
         def _make_hook(idx: int):
             def _hook(_mod: nn.Module, _inp: Any, out: tuple[torch.Tensor, ...]) -> None:
-                # out = (router_logits, router_scores, router_indices)
+                # out = (router_probs, router_scores, router_indices)
                 recorded[idx] = out[2].detach().clone()
 
             return _hook
