@@ -7,7 +7,7 @@ shift
 hostfile="$(mktemp)"
 
 unset CUDA_VISIBLE_DEVICES
-export PYTHONPATH="$test_dir/../../src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$test_dir/../../src:$test_dir${PYTHONPATH:+:$PYTHONPATH}"
 export LIBRARY_PATH="${LIBRARY_PATH:-}" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 export RAY_HEAD_IP="${RAY_HEAD_IP:-${MASTER_ADDR:-${__HOST_IP__:?Set RAY_HEAD_IP or MASTER_ADDR}}}"
 export RAY_PORT="${RAY_PORT:-6379}"
