@@ -1,5 +1,4 @@
 # AI 写的 CP 逻辑非常有问题，没有 THD，后续测试的时候先在 EP 测试做完优化，晚点再来改这里。
-"""BSHD zigzag context parallelism for Qwen3 MoE using Llama 3 all-gather KV and FA4."""
 
 from functools import partial
 from types import MethodType
@@ -43,7 +42,6 @@ def chunk_data_for_dp_cp(
 
 
 def patch_attn(model: Qwen3MoeForCausalLM, cp_mesh: DeviceMesh) -> None:
-    """cp_size == 1 保留原版 attention，cp_size > 1 替换为 Llama 3 CP attention。"""
     if cp_mesh.size() == 1:
         return
     cp_group = cp_mesh.get_group()
