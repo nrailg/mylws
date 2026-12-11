@@ -16,7 +16,7 @@ def make_input_ids(tokenizer: PreTrainedTokenizerBase, seq_len: int) -> torch.Te
 def fake_data(
     checkpoint: str,
     seq_len: int,
-    gbs: int,
+    num_samples: int,
     cp_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """构造全局 BSHD fake data（每条样本单条序列，长度对齐到 2 * cp_size）。"""
@@ -26,12 +26,12 @@ def fake_data(
     )
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     sequence = make_input_ids(tokenizer, seq_len)
-    sample_ids = torch.arange(gbs)
-    input_ids = torch.cat([sequence.roll(sample, dims=-1) for sample in range(gbs)])
+    sample_ids = torch.arange(num_samples)
+    input_ids = torch.cat([sequence.roll(sample, dims=-1) for sample in range(num_samples)])
     input_ids[:, 0] = sample_ids % tokenizer.vocab_size
     labels = F.pad(input_ids[:, 1:], (0, 1), value=-100)
     labels[sample_ids % 3 == 0, -2] = -100
     return (
-        input_ids,  # [gbs, seq_len]
-        labels,  # [gbs, seq_len]
+        input_ids,  # [num_samples, seq_len]
+        labels,  # [num_samples, seq_len]
     )

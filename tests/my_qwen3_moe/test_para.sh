@@ -6,6 +6,7 @@ checkpoint="$(cd -- "${1:?Pass a local Qwen3-30B-A3B checkpoint}" && pwd)"
 shift
 hostfile="$(mktemp)"
 
+unset CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$test_dir/../../src${PYTHONPATH:+:$PYTHONPATH}"
 export LIBRARY_PATH="${LIBRARY_PATH:-}" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 export RAY_HEAD_IP="${RAY_HEAD_IP:-${MASTER_ADDR:-${__HOST_IP__:?Set RAY_HEAD_IP or MASTER_ADDR}}}"
@@ -43,6 +44,7 @@ trap cleanup EXIT
 
 stop_ray
 mpi_run bash -c '
+    unset CUDA_VISIBLE_DEVICES
     if [[ "$OMPI_COMM_WORLD_RANK" == "0" ]]; then
         ray start --head --node-ip-address="$RAY_HEAD_IP" --port="$RAY_PORT"
     else

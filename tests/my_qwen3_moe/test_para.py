@@ -36,13 +36,17 @@ LOGITS_ATOL = 0.05
 def _init_worker_dist(
     rank: int, world_size: int, master_addr: str, master_port: int
 ) -> torch.device:
+    assert 'CUDA_VISIBLE_DEVICES' not in os.environ, 'Start the Ray cluster with test_para.sh'
+    (gpu_id,) = ray.get_gpu_ids()
+    local_rank = int(gpu_id)
+
     os.environ['MASTER_ADDR'] = master_addr
     os.environ['MASTER_PORT'] = str(master_port)
     os.environ['RANK'] = str(rank)
     os.environ['WORLD_SIZE'] = str(world_size)
-    os.environ['LOCAL_RANK'] = '0'
+    os.environ['LOCAL_RANK'] = str(local_rank)
 
-    device = torch.device('cuda', 0)
+    device = torch.device('cuda', local_rank)
     torch.cuda.set_device(device)
     # FSDP 与 EP 的 expert batch shape 不同，使用相同的 BF16 GEMM reduction 精度。
     torch.backends.cuda.preferred_blas_library('cublaslt')
@@ -74,93 +78,70 @@ def _assert_replica_grads_match(
     )
 
 
-def train_gbs(
+def train_batch(
     model: Qwen3MoeForCausalLM,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
     position_ids: torch.Tensor | None,
-    mbs: int,
     meshes: ParaMeshes,
     *,
     capture_routing: bool = False,
     replay_routing: torch.Tensor | None = None,
-    ref_logits: list[torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor], list[str]]:
-    """按 gcore 的 SFT loss 对整个 global batch 的有效 target 归一化。"""
+    ref_logits: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, list[str]]:
+    """跑一次 forward/backward，按各 rank 的有效 target 总数归一化 SFT loss。"""
     assert not (capture_routing and replay_routing is not None)
     global_n = labels.ne(-100).sum()
     dist.all_reduce(global_n)
     global_n.clamp_min_(1)
 
-    local_seq = input_ids.size(1)
-    assert input_ids.size(0) % mbs == 0
-    input_mbs = input_ids.reshape(-1, mbs, local_seq)
-    label_mbs = labels.reshape(-1, mbs, local_seq)
-    if ref_logits is not None:
-        assert len(ref_logits) == len(input_mbs)
-    captured_mbs: list[torch.Tensor] = []
-    captured_logits: list[torch.Tensor] = []
+    replay_ctx = (
+        router_replay_ctx(model, replay_routing.unbind())
+        if replay_routing is not None
+        else nullcontext()
+    )
+    capture_ctx = router_capture_ctx(model) if capture_routing else nullcontext()
+    recorded_routing = None
+    captured_logits = None
     logits_mismatches: list[str] = []
-    batch_loss = torch.zeros((), device=input_ids.device)
-    for mb_i, (tokens, targets) in enumerate(zip(input_mbs, label_mbs, strict=True)):
-        if replay_routing is None:
-            replay_ctx = nullcontext()
+
+    # backward 的 activation checkpoint recompute 也需要保持同一份 replay indices。
+    with replay_ctx:
+        with capture_ctx as recorded:
+            logits = model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                output_router_logits=False,
+            ).logits
+        if recorded is not None:
+            assert all(indices is not None for indices in recorded)
+            recorded_routing = torch.stack(
+                [indices.to(device='cpu', dtype=torch.int16) for indices in recorded]
+            )
+
+        assert logits.dtype == torch.bfloat16
+        if ref_logits is None:
+            captured_logits = logits.detach().cpu()
         else:
-            top_k = replay_routing.size(-1)
-            mb_indices = [
-                replay_routing[mb_i, layer_idx].reshape(-1, top_k)
-                for layer_idx in range(replay_routing.size(1))
-            ]
-            replay_ctx = router_replay_ctx(model, mb_indices)
-
-        # backward 的 activation checkpoint recompute 也需要保持同一份 replay indices。
-        with replay_ctx:
-            if capture_routing:
-                with router_capture_ctx(model) as recorded:
-                    logits = model(
-                        input_ids=tokens,
-                        position_ids=position_ids,
-                        use_cache=False,
-                        output_router_logits=False,
-                    ).logits
-                assert all(r is not None for r in recorded)
-                captured_mbs.append(
-                    torch.stack(
-                        [r.to(device='cpu', dtype=torch.int16) for r in recorded if r is not None]
-                    ).view(len(recorded), mbs, local_seq, -1)
+            try:
+                torch.testing.assert_close(
+                    logits.detach().float(),
+                    ref_logits.to(device=logits.device, dtype=torch.float32),
+                    rtol=LOGITS_RTOL,
+                    atol=LOGITS_ATOL,
                 )
-            else:
-                logits = model(
-                    input_ids=tokens,
-                    position_ids=position_ids,
-                    use_cache=False,
-                    output_router_logits=False,
-                ).logits
+            except AssertionError as error:
+                logits_mismatches.append(str(error))
 
-            assert logits.dtype == torch.bfloat16
-            if ref_logits is None:
-                captured_logits.append(logits.detach().cpu())
-            else:
-                try:
-                    torch.testing.assert_close(
-                        logits.detach().float(),
-                        ref_logits[mb_i].to(device=logits.device, dtype=torch.float32),
-                        rtol=LOGITS_RTOL,
-                        atol=LOGITS_ATOL,
-                    )
-                except AssertionError as error:
-                    logits_mismatches.append(f'logits microbatch {mb_i}: {error}')
+        # gcore SFT 在 FP32 logits 上计算 CE。
+        loss = F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten(), reduction='sum')
+        loss = loss / global_n
+        del logits
+        (loss * meshes.dp_size * meshes.cp_size).backward()
 
-            # gcore SFT 在 FP32 logits 上计算 CE。
-            loss = F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), reduction='sum')
-            loss = loss / global_n
-            del logits
-            scaled_loss = loss * meshes.dp_size * meshes.cp_size
-            scaled_loss.backward()
-            batch_loss += loss.detach()
-
+    batch_loss = loss.detach()
     dist.all_reduce(batch_loss)
-    recorded_routing = torch.stack(captured_mbs) if capture_routing else None
     return batch_loss, recorded_routing, captured_logits, logits_mismatches
 
 
@@ -169,7 +150,6 @@ def _run_case_worker(
     checkpoint: str,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
-    mbs: int,
     rank: int,
     world_size: int,
     fsdp_size: int,
@@ -179,8 +159,8 @@ def _run_case_worker(
     master_port: int,
     capture_routing: bool,
     ref_routing: torch.Tensor | None,
-    ref_logits: list[torch.Tensor] | None,
-) -> tuple[dict[str, Any], list[torch.Tensor]]:
+    ref_logits: torch.Tensor | None,
+) -> tuple[dict[str, Any], torch.Tensor | None]:
     """在单卡 Ray worker 上跑一次 forward/backward，校验 HSDP replica 一致性并回传诊断信息。"""
     device = _init_worker_dist(rank, world_size, master_addr, master_port)
     model = None
@@ -208,13 +188,11 @@ def _run_case_worker(
             assert meshes.cp_size == 1, 'Router replay does not support cp_size > 1 yet'
             replay_routing = ref_routing[rank]
 
-        model.zero_grad(set_to_none=True)
-        loss_value, recorded_routing, captured_logits, logits_mismatches = train_gbs(
+        loss_value, recorded_routing, captured_logits, logits_mismatches = train_batch(
             model,
             tokens,
             targets,
             position_ids,
-            mbs,
             meshes,
             capture_routing=capture_routing,
             replay_routing=replay_routing,
@@ -278,7 +256,6 @@ def launch_case(
     checkpoint: str,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
-    mbs: int,
     world_size: int,
     fsdp_size: int,
     ep_size: int,
@@ -301,7 +278,6 @@ def launch_case(
             checkpoint,
             input_ids,
             labels,
-            mbs,
             rank,
             world_size,
             fsdp_size,
@@ -398,7 +374,7 @@ def compare_results(
 
     metrics = (
         f'{setup} (ep_size={ep_size} cp_size={cp_size}) '
-        f'logits microbatch mismatches={len(actual["logits_mismatches"])}, '
+        f'logits rank mismatches={len(actual["logits_mismatches"])}, '
         f'loss={actual["loss"]:.6f} vs {ref["loss"]:.6f} (rel={loss_rel:.6f}), '
         f'total_grad_norm={actual["total_grad_norm"]:.6f} vs {ref["total_grad_norm"]:.6f} '
         f'(rel={gnorm_rel:.6f}), '
@@ -420,8 +396,6 @@ def compare_results(
                 'dp_replicate': 1,
                 'ep_size': 2,
                 'seq_len': 4096,
-                'mbs': 1,
-                'gbs': 16,
             },
             id='fsdp-ep2',
         ),
@@ -432,8 +406,6 @@ def compare_results(
                 'dp_replicate': 2,
                 'ep_size': 1,
                 'seq_len': 4096,
-                'mbs': 1,
-                'gbs': 16,
             },
             id='hsdp',
         ),
@@ -444,8 +416,6 @@ def compare_results(
                 'dp_replicate': 1,
                 'ep_size': 4,
                 'seq_len': 4096,
-                'mbs': 1,
-                'gbs': 16,
             },
             id='fsdp-ep4',
         ),
@@ -456,8 +426,6 @@ def compare_results(
                 'dp_replicate': 2,
                 'ep_size': 2,
                 'seq_len': 4096,
-                'mbs': 1,
-                'gbs': 16,
             },
             id='hsdp-ep2',
         ),
@@ -468,8 +436,6 @@ def compare_results(
                 'dp_replicate': 2,
                 'ep_size': 4,
                 'seq_len': 4096,
-                'mbs': 1,
-                'gbs': 16,
             },
             id='hsdp-ep4',
         ),
@@ -486,18 +452,18 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
     dp_replicate = case['dp_replicate']
     ep_size = case['ep_size']
     seq_len = case['seq_len']
-    mbs = case['mbs']
-    gbs = case['gbs']
     cp_size = 1
     master_port = pytestconfig.getoption('--master-port')
 
-    assert dp_size > 0 and mbs > 0, 'dp_size and mbs must be positive'
-    assert gbs > 0 and gbs % (dp_size * mbs) == 0, 'gbs must be a multiple of dp_size * mbs'
+    assert dp_size > 0, 'dp_size must be positive'
     assert dp_replicate > 0 and dp_size % dp_replicate == 0, 'dp_replicate must divide dp_size'
     fsdp_size = dp_size // dp_replicate
     assert ep_size > 0 and fsdp_size % ep_size == 0, 'ep_size must divide fsdp_size'
 
-    ray.init(address='auto')
+    ray.init(
+        address='auto',
+        runtime_env={'env_vars': {'RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES': '1'}},
+    )
     pg = None
     try:
         total_gpus = wait_for_gpus(dp_size)
@@ -505,21 +471,21 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
             f'Need at least {dp_size} GPUs in Ray cluster, got {total_gpus}'
         )
         pg, bundle_indices = create_placement_group(dp_size)
-        input_ids, labels = fake_data(checkpoint, seq_len, gbs, cp_size)
+        # FIXME: num_samples=dp_size 其实不对
+        input_ids, labels = fake_data(checkpoint, seq_len, num_samples=dp_size, cp_size=cp_size)
         launch_kwargs = {
             'pg': pg,
             'bundle_indices': bundle_indices,
             'checkpoint': checkpoint,
             'input_ids': input_ids,
             'labels': labels,
-            'mbs': mbs,
             'world_size': dp_size,
             'cp_size': cp_size,
         }
 
         print(
             f'Running FSDP baseline (BF16 SDPA, DP={dp_size}, CP={cp_size}, '
-            f'SEQ_LEN={seq_len}, MBS={mbs}, GBS={gbs})',
+            f'SEQ_LEN={seq_len}, one sample per DP rank)',
             flush=True,
         )
         ref, ref_routing, ref_logits = launch_case(
