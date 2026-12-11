@@ -1,8 +1,10 @@
-"""用 Ray + pytest 对照 30B Qwen3 MoE 的 BSHD 并行布局（FSDP / EP / CP / HSDP）。
+"""用 Ray + pytest 对照 30B Qwen3 MoE 的 BSHD 并行布局（FSDP / HSDP / EP）。
 
-两个布局均使用 HF SDPA，端到端校验 logits、loss 和 grad norm。
-两节点 16 卡用 test_para.sh 拉起 Ray 集群后运行：
-    ./tests/my_qwen3_moe/test_para.sh /path/to/Qwen3-30B-A3B
+各布局均使用 HF SDPA，端到端校验 logits、loss 和 grad norm。
+用 test_para.sh 拉起两节点 Ray 集群并运行 4096-token 测试：
+    bash tests/my_qwen3_moe/test_para.sh /path/to/Qwen3-30B-A3B
+
+两节点 16 卡的 4096-token 测试已在 transformers==5.5.4 上通过。
 """
 
 import gc
@@ -340,7 +342,7 @@ def compare_results(
     per_param_rel: float = 0.05,
     atol_per_param: float = 1e-3,
 ) -> None:
-    """汇总 logits、loss 和各项 grad norm 的偏差。"""
+    """校验 logits、loss 和各项 grad norm 是否在容差内。"""
     mismatches = list(actual['logits_mismatches'])
 
     loss_rel = abs(actual['loss'] - ref['loss']) / max(abs(ref['loss']), 1e-12)
@@ -404,106 +406,148 @@ def compare_results(
         f'worst_param={worst_param} (ratio={worst_ratio:.4f})'
     )
     mismatches.extend(param_mismatches)
-    assert not mismatches, '\n'.join((metrics, *mismatches))
     print(metrics, flush=True)
+    assert not mismatches, '\n'.join((metrics, *mismatches))
 
 
-def test_qwen3_moe_para(pytestconfig: pytest.Config) -> None:
-    """固定 dp_size，用 Ray 对照 30B Qwen3 MoE 的多种并行布局（FSDP / EP / CP / HSDP）。"""
+@pytest.mark.parametrize(
+    'case',
+    [
+        pytest.param(
+            {
+                'setup': 'FSDP+EP',
+                'dp_size': 16,
+                'dp_replicate': 1,
+                'ep_size': 2,
+                'seq_len': 4096,
+                'mbs': 1,
+                'gbs': 16,
+            },
+            id='fsdp-ep2',
+        ),
+        pytest.param(
+            {
+                'setup': 'HSDP',
+                'dp_size': 16,
+                'dp_replicate': 2,
+                'ep_size': 1,
+                'seq_len': 4096,
+                'mbs': 1,
+                'gbs': 16,
+            },
+            id='hsdp',
+        ),
+        pytest.param(
+            {
+                'setup': 'FSDP+EP',
+                'dp_size': 16,
+                'dp_replicate': 1,
+                'ep_size': 4,
+                'seq_len': 4096,
+                'mbs': 1,
+                'gbs': 16,
+            },
+            id='fsdp-ep4',
+        ),
+        pytest.param(
+            {
+                'setup': 'HSDP+EP',
+                'dp_size': 16,
+                'dp_replicate': 2,
+                'ep_size': 2,
+                'seq_len': 4096,
+                'mbs': 1,
+                'gbs': 16,
+            },
+            id='hsdp-ep2',
+        ),
+        pytest.param(
+            {
+                'setup': 'HSDP+EP',
+                'dp_size': 16,
+                'dp_replicate': 2,
+                'ep_size': 4,
+                'seq_len': 4096,
+                'mbs': 1,
+                'gbs': 16,
+            },
+            id='hsdp-ep4',
+        ),
+    ],
+)
+def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> None:
+    """对照 FSDP baseline，校验当前并行布局的 logits、loss 和 grad norm。"""
     checkpoint = pytestconfig.getoption('--checkpoint')
     if checkpoint is None:
         pytest.skip('Pass --checkpoint to run the 30B Qwen3 MoE parallel parity test')
 
-    dp_size = int(pytestconfig.getoption('--dp-size'))
-    seq_len = int(pytestconfig.getoption('--seq-len'))
-    mbs = int(pytestconfig.getoption('--mbs'))
-    gbs_opt = pytestconfig.getoption('--gbs')
-    master_port = int(pytestconfig.getoption('--master-port'))
+    setup = case['setup']
+    dp_size = case['dp_size']
+    dp_replicate = case['dp_replicate']
+    ep_size = case['ep_size']
+    seq_len = case['seq_len']
+    mbs = case['mbs']
+    gbs = case['gbs']
+    cp_size = 1
+    master_port = pytestconfig.getoption('--master-port')
 
-    assert dp_size > 0 and dp_size % 2 == 0, 'dp_size must be a positive even integer'
-    assert mbs > 0, 'mbs must be positive'
-    gbs = int(gbs_opt)
+    assert dp_size > 0 and mbs > 0, 'dp_size and mbs must be positive'
+    assert gbs > 0 and gbs % (dp_size * mbs) == 0, 'gbs must be a multiple of dp_size * mbs'
+    assert dp_replicate > 0 and dp_size % dp_replicate == 0, 'dp_replicate must divide dp_size'
+    fsdp_size = dp_size // dp_replicate
+    assert ep_size > 0 and fsdp_size % ep_size == 0, 'ep_size must divide fsdp_size'
 
-    # (setup, world_size, fsdp_size, ep_size, cp_size)
-    ref_case = ('FSDP', dp_size, dp_size, 1, 1)
-    target_cases = (('HSDP+EP', dp_size, dp_size // 2, 2, 1),)
-
-    all_cases = (ref_case, *target_cases)
-    max_cp_size = max(cp_size for _, _, _, _, cp_size in all_cases)
-    assert seq_len > 0 and seq_len % (2 * max_cp_size) == 0, (
-        f'seq_len must be a positive multiple of {2 * max_cp_size}'
-    )
-    max_gpus = max(world_size for _, world_size, _, _, _ in all_cases)
     ray.init(address='auto')
     pg = None
     try:
-        total_gpus = wait_for_gpus(max_gpus)
-        assert total_gpus >= max_gpus, (
-            f'Need at least {max_gpus} GPUs in Ray cluster, got {total_gpus}'
+        total_gpus = wait_for_gpus(dp_size)
+        assert total_gpus >= dp_size, (
+            f'Need at least {dp_size} GPUs in Ray cluster, got {total_gpus}'
         )
-        pg, bundle_indices = create_placement_group(max_gpus)
+        pg, bundle_indices = create_placement_group(dp_size)
+        input_ids, labels = fake_data(checkpoint, seq_len, gbs, cp_size)
+        launch_kwargs = {
+            'pg': pg,
+            'bundle_indices': bundle_indices,
+            'checkpoint': checkpoint,
+            'input_ids': input_ids,
+            'labels': labels,
+            'mbs': mbs,
+            'world_size': dp_size,
+            'cp_size': cp_size,
+        }
 
-        input_ids, labels = fake_data(checkpoint, seq_len, gbs, max_cp_size)
-
-        setup, world_size, fsdp_size, ep_size, case_cp_size = ref_case
         print(
-            f'Running baseline {setup} (BF16 SDPA, GPUs={world_size}, DP={dp_size}, '
-            f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
+            f'Running FSDP baseline (BF16 SDPA, DP={dp_size}, CP={cp_size}, '
+            f'SEQ_LEN={seq_len}, MBS={mbs}, GBS={gbs})',
             flush=True,
         )
         ref, ref_routing, ref_logits = launch_case(
-            pg,
-            bundle_indices,
-            checkpoint,
-            input_ids,
-            labels,
-            mbs,
-            world_size,
-            fsdp_size,
-            ep_size,
-            case_cp_size,
-            master_port,
+            **launch_kwargs,
+            fsdp_size=dp_size,
+            ep_size=1,
+            master_port=master_port,
             capture_routing=True,
         )
         assert ref_routing is not None
         print(
-            f'{setup} baseline loss={ref["loss"]:.6f}, '
+            f'FSDP baseline loss={ref["loss"]:.6f}, '
             f'total_grad_norm={ref["total_grad_norm"]:.6f}, '
             f'routing={tuple(ref_routing.shape)}',
             flush=True,
         )
 
-        for idx, (setup, world_size, fsdp_size, ep_size, case_cp_size) in enumerate(
-            target_cases, start=1
-        ):
-            print(
-                f'Checking {setup} (BF16 SDPA, GPUs={world_size}, DP={dp_size}, '
-                f'FSDP={fsdp_size}, EP={ep_size}, CP={case_cp_size}, MBS={mbs}, GBS={gbs})',
-                flush=True,
-            )
-            actual, _, _ = launch_case(
-                pg,
-                bundle_indices,
-                checkpoint,
-                input_ids,
-                labels,
-                mbs,
-                world_size,
-                fsdp_size,
-                ep_size,
-                case_cp_size,
-                master_port + idx,
-                ref_routing=ref_routing,
-                ref_logits=ref_logits,
-            )
-            compare_results(setup, ep_size, case_cp_size, ref, actual)
-            print(
-                f'{setup} matches FSDP logits, loss and grad norms '
-                f'(DP={dp_size}, MBS={mbs}, GBS={gbs})',
-                flush=True,
-            )
+        print(f'Checking {setup} (FSDP={fsdp_size}, EP={ep_size})', flush=True)
+        actual, _, _ = launch_case(
+            **launch_kwargs,
+            fsdp_size=fsdp_size,
+            ep_size=ep_size,
+            master_port=master_port + 1,
+            ref_routing=ref_routing,
+            ref_logits=ref_logits,
+        )
+        compare_results(setup, ep_size, cp_size, ref, actual)
     finally:
         if pg is not None:
             remove_placement_group(pg)
-        if ray.is_initialized():
-            ray.shutdown()
+        ray.shutdown()
