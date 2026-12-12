@@ -14,6 +14,7 @@ Lightweight implementations and examples for personal learning.
 - [NCCL window registration](examples/nccl-wnd-reg/README.md) demonstrates symmetric windows and measures AllGather latency in C++.
 - [NCCL Simple LSA Kernel](examples/nccl-simple-lsa/README.md) verifies a device-side in-place AllReduce over PCIe P2P.
 - [NCCL Pure GIN AlltoAll](examples/nccl-gin-alltoall/README.md) compares device-initiated network AlltoAll with `ncclAlltoAll`.
+- [Qwen3 MoE Ulysses attention](examples/my_qwen3_moe/README.md) compares NCCL and Copy Engine exchange for full and sliding-window GQA on two GPUs.
 - [Copy Engine all-to-all](examples/bench_ce/README.md) compares manual CUDA peer copies, default NCCL, and NCCL Zero-CTA on 2, 4, and 8 GPUs.
 - [CUDA Graph with autograd](examples/cuda_graph_autograd/README.md) captures a single function inside an eager training loop.
 - [Stream + Event sliding-window prefetch](examples/stream_event_prefetch/README.md) overlaps pinned H2D weight transfers with GPU compute using a fixed ring buffer and `CUDAEvent` backpressure.

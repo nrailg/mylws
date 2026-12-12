@@ -50,3 +50,41 @@ NCCL 2.29.7、FA2 2.8.3、FA3 3.0.1。以下 8 组均通过各自 backend 的输
 在 32768 tokens 下，FA3 的 full causal 和 SWA 512 吞吐分别为 FA2 的 1.59 倍和 1.25 倍。
 在 `1023+3073` 下，FA3 的 GPU 活动时间更短，实际吞吐却低于 FA2。两种口径不能互换。
 本次未测 CP4 或完整训练吞吐。日志位于 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/fa3-c52c29e-20261212-1306/benchmark.log`。
+
+## CE 与 head group
+
+[benchmark_ce.py](benchmark_ce.py) 用同一份 BF16 输入对照上面的 NCCL 路径。单机 CP2，
+每个 rank 在完整 pack 上计算 16Q/2KV。单组只调一次 FA3，双组在两个 stream 上各算 8Q/1KV。
+每轮轮换次序，wall time 口径同上。另测预热后单次调用的 PyTorch 临时显存峰值，常驻 workspace 单列。
+`--trace-dir` 保存单独预排队的 CUDA trace，每卡取 5 次 P2P copy 与 attention kernel 的区间交集均值。
+FA3 的 kernel 数包含 varlen 准备工作。交集不能直接换算成 wall time 的节省量。
+
+同一双卡环境，另用 cuda-bindings 13.4.4、Triton 3.7.1。
+以下命令演示 32768 SWA 512。将 `--seq-lengths` 改为 `1023 3073` 可测短 pack，
+去掉 `--window-size 512` 可测 full causal。每组先核对输出，再单独计时。
+日志及 trace 位于 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-20261212-1337/`。
+
+### SGLang 对照
+
+用 [SGLang 5726ab3](https://github.com/sgl-project/sglang/blob/5726ab3906cd8eb4afdf826631aee36f008b99e7/python/sglang/multimodal_gen/runtime/distributed/device_communicators/ipc_a2a_multi.py#L579)
+的 `IpcA2AMultiState.pipelined_attention`，指定 1、2 组，确认实际发送组数。直接调用底层接口，
+不走上层自动选择或 NCCL fallback。需要这个版本的源码、CUDA JIT 工具链和同机 GPU P2P。
+
+```bash
+export PYTHONPATH="$SGLANG_DIR/python:$PWD/src"
+torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py --seq-lengths 32768 --window-size 512 --trace-dir outputs/ce-sg
+```
+
+对照未分片 FA3 逐元素相同。每轮 50 次，以下为各路径的 wall time（ms）。
+
+| Pack | Attention | NCCL | sg1 | sg2 |
+| --- | --- | ---: | ---: | ---: |
+| 1023+3073 | Full | 1.068 | 0.583 | 0.856 |
+| 1023+3073 | SWA 512 | 1.080 | 0.585 | 0.862 |
+| 32768 | Full | 32.187 | 31.559 | 31.314 |
+| 32768 | SWA 512 | 2.617 | 1.998 | 1.755 |
+
+在 32768 SWA 512 上，双组比 NCCL 吞吐高 49.1%，比单组高 13.8%。
+单组和双组每卡都发送 144 MiB，双组的 copy 与 FA3 交集约 201 μs。
+双组还改变了 FA3 的调用次数和 head 数，不能把它与单组的全部差值归因于 overlap。
+单卡 IPC pool 为 450 MiB，双组临时峰值 257 MiB，NCCL 临时峰值 544 MiB。
