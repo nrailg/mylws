@@ -9,7 +9,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from transformers import AutoModelForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
-from .cp import patch_attn
+from .cp import FLASH_ATTN_IMPLEMENTATION, patch_attn
 from .ep import shard_and_patch_ep
 
 
@@ -86,7 +86,7 @@ def load_model_distributed(
         model = AutoModelForCausalLM.from_config(
             config,
             dtype=torch.float32,
-            attn_implementation='flash_attention_2',
+            attn_implementation=FLASH_ATTN_IMPLEMENTATION,
             experts_implementation='grouped_mm',
         )
     patch_attn(model, meshes.cp_mesh)

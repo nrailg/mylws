@@ -2,6 +2,24 @@
 
 每个子目录放一个独立的 lib，将 `src` 加入 `PYTHONPATH` 后使用。
 
+## my_qwen3_moe
+
+[并行训练](my_qwen3_moe/para.py)的 CP1 和 [Ulysses](my_qwen3_moe/cp.py) 共用 FlashAttention 3 varlen。
+环境需安装 Transformers 能识别的 `flash-attn-3`，模型要求 `attention_dropout=0`。
+Qwen3-30B-A3B 有 32 个 Q heads 和 4 个 KV heads，CP size 必须同时整除两个 head 数。
+
+在两张 GPU 上直接验证 `_ulysses_attention_forward`，无需构建模型、加载 checkpoint 或启动 Ray。
+模型级的 logits、loss 和梯度范数对照见 [test_para.py](../tests/my_qwen3_moe/test_para.py)。
+
+```bash
+PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp.py
+```
+
+2026-12-25 在两张 H20 上使用 PyTorch 2.13.0+cu130、NCCL 2.29.7、Transformers 5.16.1 和
+`flash-attn-3` 3.0.1 通过测试。对 BF16 pack `[1023, 3073]`，CP2 的 full causal 和 SWA 512
+在 `deterministic=True` 下的输出及 `dQ/dK/dV` 与未分片 FA3 逐元素一致。
+SWA 只用于独立测试，模型仍沿用 checkpoint 的 attention 配置。
+
 ## my_gemm
 
 `from my_gemm import my_gemm`，调用 `C = my_gemm(A, B)` 计算 `A @ B`。输入为同一 CUDA 设备上的 BF16 矩阵，形状分别为 `[M, K]` 和 `[K, N]`，输出为 `[M, N]`。三个维度均须大于零，支持非连续输入和尾块。
