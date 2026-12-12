@@ -1,9 +1,10 @@
-"""在同一 CP2 group 内比较 NCCL 和 SGLang 的 CE Ulysses forward。"""
+"""在同一 CP2 group 内比较 NCCL 和 CE 多 stream 的 FA3 attention。"""
 
 import argparse
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from itertools import accumulate
 from pathlib import Path
 
@@ -11,15 +12,12 @@ import torch
 import torch.distributed as dist
 from benchmark_cp import REPEATS, active_us, heads_to_tokens, tokens_to_heads
 from flash_attn_interface import flash_attn_varlen_func
-from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
-    IpcA2AMultiState,
-)
 from torch.distributed._functional_collectives import wait_tensor
 from torch.profiler import ProfilerActivity, profile
 
 WARMUP = 10
 TRACE_ITERS = 5
-Step = Callable[[], torch.Tensor]
+Step = Callable[[], torch.Tensor | tuple[torch.Tensor, ...]]
 
 
 def measure(cases: dict[str, Step], iters: int, tokens: int) -> None:
@@ -94,8 +92,7 @@ def timeline(name: str, run: Step, directory: Path) -> None:
     )
 
 
-@torch.no_grad()
-def benchmark(args: argparse.Namespace) -> None:
+def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
     """在同一组输入上分别对照完整 pack，再测各路径。"""
     group = dist.group.WORLD
     rank = dist.get_rank()
@@ -106,17 +103,29 @@ def benchmark(args: argparse.Namespace) -> None:
     longest = max(args.seq_lengths)
     window = (-1, -1) if args.window_size is None else (args.window_size - 1, 0)
     if rank == 0:
-        print(f'CP2 pack={args.seq_lengths} window={window} BF16 32Q/4KV D=128 iters={args.iters}')
+        print(
+            f'CP2 pack={args.seq_lengths} window={window} BF16 32Q/4KV D=128 iters={args.iters} fwd_bwd={args.backward}'
+        )
     generator = torch.Generator(device='cuda').manual_seed(42)
     full = [
         torch.randn(tokens, h, 128, dtype=torch.bfloat16, device='cuda', generator=generator)
         for h in (32, 4, 4)
     ]
-    q, k, v = (x.chunk(2)[rank] for x in full)
+    shard = slice(rank * (tokens // 2), (rank + 1) * (tokens // 2))
+    q, k, v = (x[shard].detach().requires_grad_(args.backward) for x in full)
 
     def attend(q, k, v):
         return flash_attn_varlen_func(
-            q, k, v, cu, cu, longest, longest, causal=True, window_size=window
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            longest,
+            longest,
+            causal=True,
+            window_size=window,
+            deterministic=args.backward,
         )
 
     def nccl():
@@ -124,53 +133,112 @@ def benchmark(args: argparse.Namespace) -> None:
         q_all, k_all, v_all = (wait_tensor(x) for x in received)
         return wait_tensor(heads_to_tokens(attend(q_all, k_all, v_all), group))
 
-    state = IpcA2AMultiState()
-    state.init(group)
-    cases = {
-        'nccl': nccl,
-        'sg1': lambda: state.pipelined_attention(q, k, v, attend, groups=1),
-        'sg2': lambda: state.pipelined_attention(q, k, v, attend, groups=2),
-    }
-    expected = attend(*full).chunk(2)[rank]
-    for name, run in cases.items():
-        out = run()
-        assert out is not None, name
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
-    state.check_timeout()
-    pool = state.pools[q.dtype]
-    assert len(state.pipe_group_streams) == 2
+    # nccl 作为性能基线，通过 all_to_all_single 交换 Q/K/V 和 attention 输出。
+    cases = {'nccl': nccl}
+    if args.impl == 'sglang':
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
+            IpcA2AMultiState,
+        )
+
+        state = IpcA2AMultiState()
+        state.init(group)
+        cases['sg1'] = lambda: state.pipelined_attention(q, k, v, attend, groups=1)
+        cases['sg2'] = lambda: state.pipelined_attention(q, k, v, attend, groups=2)
+    else:
+        from my_qwen3_moe.cp_ceo import CEUlysses
+
+        # ce1 用一个 head group，测量单组 CE 的表现。
+        # ce2_wait 等全部输入传输完成，再依次执行两个 head group 的 attention。
+        # ce2 中每个 head group 的输入就绪后，即可在各自的 CUDA stream 上执行 attention。
+        configs = [('ce1', 1, True), ('ce2_wait', 2, False), ('ce2', 2, True)]
+        for name, groups, overlap in configs:
+            runner = stack.enter_context(
+                CEUlysses(
+                    group,
+                    local_tokens=tokens // 2,
+                    q_heads=32,
+                    kv_heads=4,
+                    head_dim=128,
+                    groups=groups,
+                    overlap=overlap,
+                )
+            )
+            cases[name] = lambda runner=runner: runner(
+                q, k, v, cu, longest, window_size=args.window_size, deterministic=args.backward
+            )
+        if rank == 0:
+            print(f'CE workspace per runner {runner.workspace_bytes / 2**20:.2f} MiB')
+
+    # 使用完整 pack 的上游梯度，分别核对每个 rank 的 token shard。
+    if args.backward:
+        for x in full:
+            x.requires_grad_()
+        grad = torch.randn(full[0].shape, dtype=q.dtype, device=q.device, generator=generator)
+
+        def with_backward(run):
+            def step():
+                out = run()
+                return (out, *torch.autograd.grad(out, (q, k, v), grad[shard]))
+
+            return step
+
+        cases = {name: with_backward(run) for name, run in cases.items()}
+
+    def check() -> None:
+        ref = attend(*full)
+        expected = (ref, *torch.autograd.grad(ref, full, grad)) if args.backward else (ref,)
+        for name, run in cases.items():
+            actual = run()
+            assert actual is not None, name
+            results = actual if args.backward else (actual,)
+            for x, y in zip(results, expected, strict=True):
+                torch.testing.assert_close(x, y[shard], rtol=0, atol=0)
+
+    check()
+    if args.impl == 'sglang':
+        state.check_timeout()
+        pool = state.pools[q.dtype]
+        assert len(state.pipe_group_streams) == 2
+        if rank == 0:
+            print(f'IPC pool {pool.nbytes(q.element_size()) / 2**20:.2f} MiB')
+        calls, sent = pool.calls, pool.groups_sent
     if rank == 0:
-        print(f'Parity OK, IPC pool {pool.nbytes(q.element_size()) / 2**20:.2f} MiB')
-    del expected, out
-    calls, sent = pool.calls, pool.groups_sent
+        print('Parity OK')
     measure(cases, args.iters, tokens)
     if args.trace_dir:
         for name, run in cases.items():
             timeline(name, run, args.trace_dir)
-    state.check_timeout()
-    runs = WARMUP + 1 + REPEATS * args.iters + (TRACE_ITERS if args.trace_dir else 0)
-    assert pool.calls - calls == 2 * runs and pool.groups_sent - sent == 3 * runs
-    del pool
-    torch.cuda.synchronize()
-    dist.barrier()
-    state.reset()
-    dist.barrier()
-    torch.cuda.ipc_collect()
+    if args.impl == 'sglang':
+        state.check_timeout()
+        runs = WARMUP + 1 + REPEATS * args.iters + (TRACE_ITERS if args.trace_dir else 0)
+        assert pool.calls - calls == 2 * runs and pool.groups_sent - sent == 3 * runs
+        del pool
+        torch.cuda.synchronize()
+        dist.barrier()
+        state.reset()
+        dist.barrier()
+        torch.cuda.ipc_collect()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--impl', choices=('sglang', 'ce'), default='ce')
+    parser.add_argument(
+        '--backward', action='store_true', help='Measure forward and backward together'
+    )
     parser.add_argument('--seq-lengths', type=int, nargs='+', default=[1023, 3073])
     parser.add_argument('--window-size', type=int)
     parser.add_argument('--iters', type=int, default=50)
     parser.add_argument('--trace-dir', type=Path)
     args = parser.parse_args()
+    assert not args.backward or args.impl == 'ce'
     assert args.iters > 0 and all(s > 0 for s in args.seq_lengths)
     assert args.window_size is None or args.window_size > 0
     device = torch.device('cuda', int(os.environ['LOCAL_RANK']))
     torch.cuda.set_device(device)
     dist.init_process_group('nccl', device_id=device)
     try:
-        benchmark(args)
+        with ExitStack() as stack, torch.set_grad_enabled(args.backward):
+            benchmark(args, stack)
     finally:
         dist.destroy_process_group()

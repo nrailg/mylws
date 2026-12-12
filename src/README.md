@@ -20,7 +20,37 @@ PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp.py
 在 `deterministic=True` 下的输出及 `dQ/dK/dV` 与未分片 FA3 逐元素一致。
 SWA 只用于独立测试，模型仍沿用 checkpoint 的 attention 配置。
 
-[单层 forward 吞吐测试](../examples/my_qwen3_moe/README.md)
+### 独立 CE 实验
+
+[CEUlysses](my_qwen3_moe/cp_ceo.py) 用 FA3 计算每组完整的 GQA heads。
+[CEExchange](my_qwen3_moe/ce_exchange.py) 在同机 GPU 间通过 symmetric memory 和
+`cudaMemcpy2DAsync` 交换 head slice，`cuStreamWriteValue32` / `cuStreamWaitValue32` 通知对端。
+每轮先等对端允许复用 buffer，再按组发布输入到达和结果返回信号。不同轮次使用递增的 epoch。
+一阶 backward 交换 dO，调用 FA3 的 `_flash_attn_backward`，再把 dQ/dK/dV 按 token 发回。
+
+```python
+from my_qwen3_moe.cp_ceo import CEUlysses
+
+with CEUlysses(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=128, groups=2) as cp:
+    out = cp(q, k, v, cu_seqlens, max_seqlen, deterministic=True)
+    out.backward(dout)
+```
+
+- 需要同机 P2P、NCCL ProcessGroup、PyTorch symmetric memory、`cuda.bindings` 和 FA3 3.0.1。
+  初始化前绑定当前 GPU。各 rank 等长切分 token，BF16 输入为本地 `[T/P, H, 128]`，每行 head 和 D 连续。
+  KV head 数必须是 `P × groups` 的整数倍，例如 CP2 可用 1 或 2 组。
+- 各 rank 使用相同的完整 pack metadata。`cu_seqlens` 是从 0 到 T 递增的 CUDA int32 前缀和，
+  `max_seqlen` 是最长文档长度。调用者保证值正确，热路径不读回 GPU 检查。默认 full causal，
+  `window_size` 包含当前 token。
+- 仅支持 eager。各 rank 在创建实例的 stream 上以相同顺序调用 forward 和 backward，并在退出
+  `with` 前完成反向。返回的 tensor 独立于复用的 workspace。若某个 rank 提前退出，其余 rank
+  的设备端 wait 不会自动超时，需由分布式 launcher 一起终止。
+
+```bash
+PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp_ceo.py
+```
+
+[单层计时、显存与 CUDA trace](../examples/my_qwen3_moe/README.md)
 
 ## my_gemm
 

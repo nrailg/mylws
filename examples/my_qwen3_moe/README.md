@@ -72,7 +72,7 @@ FA3 的 kernel 数包含 varlen 准备工作。交集不能直接换算成 wall 
 
 ```bash
 export PYTHONPATH="$SGLANG_DIR/python:$PWD/src"
-torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py --seq-lengths 32768 --window-size 512 --trace-dir outputs/ce-sg
+torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py --impl sglang --seq-lengths 32768 --window-size 512 --trace-dir outputs/ce-sg
 ```
 
 对照未分片 FA3 逐元素相同。每轮 50 次，以下为各路径的 wall time（ms）。
@@ -88,3 +88,38 @@ torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py -
 单组和双组每卡都发送 144 MiB，双组的 copy 与 FA3 交集约 201 μs。
 双组还改变了 FA3 的调用次数和 head 数，不能把它与单组的全部差值归因于 overlap。
 单卡 IPC pool 为 450 MiB，双组临时峰值 257 MiB，NCCL 临时峰值 544 MiB。
+
+### CE + FA3
+
+使用[本地 CE 实现](../../src/README.md#my_qwen3_moe)，无需 SGLang。
+`ce1` 一组，`ce2_wait` 等全部输入交换完成再顺序执行两组 FA3 和输出交换，
+`ce2` 按组在不同 stream 上执行。后两者分组、调用次数和通信量相同。
+启用 `--backward` 后计时覆盖 forward 和一阶 backward，使用 `deterministic=True`。
+
+```bash
+export PYTHONPATH="$PWD/src"
+torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py --impl ce --seq-lengths 32768 --window-size 512 --trace-dir outputs/ce-fwd
+torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py --impl ce --seq-lengths 32768 --window-size 512 --backward --iters 10 --trace-dir outputs/ce-bwd
+```
+
+FA3 各路径的 O 与未分片 FA3 逐元素相同，带反向时也逐元素核对 dQ/dK/dV。
+下表耗时单位为 ms。每轮 forward 连续测 50 次，前反向合计连续测 10 次。
+最后一列是相同分组下打开 overlap 的吞吐变化，按 `ce2_wait / ce2 - 1` 计算。
+
+| Pack | Attention | 计时范围 | NCCL | ce1 | ce2_wait | ce2 | 双组 overlap |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1023+3073 | Full | forward | 1.095 | 0.472 | 0.655 | 0.664 | −1.3% |
+| 1023+3073 | SWA 512 | forward | 1.072 | 0.372 | 0.637 | 0.647 | −1.6% |
+| 32768 | Full | forward | 32.188 | 31.607 | 31.724 | 31.449 | +0.9% |
+| 32768 | SWA 512 | forward | 2.611 | 2.034 | 2.114 | 1.853 | +14.1% |
+| 1023+3073 | Full | forward + backward | 2.693 | 1.813 | 2.269 | 2.245 | +1.1% |
+| 1023+3073 | SWA 512 | forward + backward | 2.759 | 1.792 | 2.270 | 2.259 | +0.5% |
+| 32768 | Full | forward + backward | 113.018 | 111.990 | 113.903 | 111.641 | +2.0% |
+| 32768 | SWA 512 | forward + backward | 40.213 | 39.162 | 40.480 | 39.182 | +3.3% |
+
+在 32768 SWA 512 上，`ce2` 相对 NCCL 的 forward 吞吐提高 40.9%，前反向合计提高 2.6%。
+两者的差异还包含 layout copy、通信方式和 host 调度。对 `1023+3073`，单组 CE 最快。
+在 32768 上每个 rank 的 forward 发送 144 MiB，双组共 8 次 P2P copy，
+SWA 的 copy 与 FA3 交集从串行的 0 增至约 173 μs。
+每个 CE 实例每卡常驻 288 MiB。`ce2` 的临时峰值为 forward 192 MiB、前反向 742 MiB，
+NCCL 对应为 544 和 1031 MiB。计入常驻区后两者的前反向峰值接近。
