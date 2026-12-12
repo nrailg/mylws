@@ -1,50 +1,47 @@
 ---
 name: mylws-develop
 description: >-
-  Plan, implement, and test changes to lightweight implementations, learning examples,
-  and documentation in mylws.
+  开发、修复或重构 mylws 的轻量实现、学习示例和文档。
+  支持渐进式 PR 模式，按子目标拆分改动，让用户在 VS Code 中逐个评审未提交的 diff。
 ---
 
 # mylws-develop
 
-Follow Plan → Code → Test.
+**默认模式**按「制定方案 → 开发 → 评审 → 修复 → 测试 → 提高可读性」执行。
+两种模式都由 AI 主动完成开发、评审、修复和测试，无需用户逐步下达指令。
 
-## Plan
+**渐进式 PR 模式**在默认流程后追加「备份并拆分 → 逐个评审」。
+用户要求此模式或一次只看一个 diff 时，开发前先读 [渐进式 PR 流程](progressive-pr.md)，保护初始工作区。
+收到 `apply next PR diff` 或继续已有评审时，直接按该流程恢复进度。
 
-- Identify the goal, scope, relevant README files and dependencies, existing workspace changes, and acceptance checks. Keep the plan brief and match its detail to the task. Use `mymemo` when a plan needs to be saved.
-- Proceed directly for routine work. For exploratory work such as new algorithms, optimizations, architectures, CUDA kernels, or Torch operators, search the web and GitHub for prior work, including issues and PRs. Present the findings and wait for the user to confirm the direction before planning or coding. Reuse confirmation already given for the same direction.
-- For exploratory work, identify the reference or baseline and correctness criteria. Include metrics and measurement conditions for optimizations. If the evidence calls for a different algorithm or architecture, research it and confirm the new direction before proceeding.
+## 制定方案
 
-## Code
+- 常规任务直接推进。新算法、性能优化、架构设计、CUDA kernel、Torch operator 等探索性任务，先搜索网页和 GitHub 上的已有工作，包括 issue 和 PR。汇报发现，等用户确认方向后再制定方案或编码。同一方向已获确认时无需重复询问。
+- 检查工作区的已有改动，阅读相关 README 和依赖说明。编码前列出需求，按子目标说明涉及的文件、依赖关系、实现方案、测试和验收标准。详略与任务规模相符，需要保存方案时使用 `mymemo`。
+- 探索性任务要明确参考实现或基线及正确性标准。优化任务还要列出指标和测量条件。若证据指向不同的算法或架构，重新调研并确认新方向。
 
-- Apply the [Primary principle, Style, and Coding (Design) rules](../mylws-code-review/SKILL.md#primary-principle) during implementation. Keep reusable implementations under `src/` and learning examples under `examples/`.
-- Preserve unrelated workspace changes. Update relevant documentation and add or adjust tests where they protect behavior. For exploratory work, verify the smallest critical hypothesis first.
+## 开发
 
-## Test
+- 遵循 [mylws-code-review 的开发规范](../mylws-code-review/SKILL.md#首要原则)，只改任务涉及的内容，保留用户的其他改动。探索性任务先用最小实验验证关键假设。
+- 同步更新相关文档，按需补充或调整测试。默认从源码运行，只有用户要求打包时才使用 editable install、`uv sync` 或会隐式安装依赖的 `uv run`。
+- 安装、升级和下载沿用已有授权，确需额外授权时说明软件包、版本和目标环境。
 
-- Use [mylws-test](../mylws-test/SKILL.md) to run the smallest checks that cover the change. Use applicable checks for documentation and low-impact changes.
-- Fix failures caused by the change and rerun affected checks. Return to Plan if a fundamental assumption, requirement, or interface goal changes.
-- Report the result, the checks that ran, and anything the available environment could not verify. Commit and push as authorized by the user.
+## 评审
 
-## Dependencies and development environment
+按 [评审流程](../mylws-code-review/SKILL.md#评审流程) 对照需求检查完整 diff 和新增文件。小改动可自审，独立评审能提高质量时委派只读评审，明确范围与需要的证据。
 
-- Use the local Mac for development and available lightweight checks. Verify Linux, CUDA, and NIXL behavior in the relevant remote environment.
-- Check existing versions and required APIs before deciding whether to install or upgrade. Keep installed versions that meet the requirements.
-- Install, upgrade, and download within the authorization for the current task. If additional authorization is needed, identify the package, version, and target environment. Reuse authorization already granted.
-- Prefer an isolated venv for incompatible dependencies. Keep trial installations out of shared training environments. Install and run with the same interpreter, for example using `python -m pip`.
-- Run from source. Use editable installs, `uv sync`, or an implicitly installing `uv run` only when packaging is requested.
-- Record verified versions and environments in the relevant implementation or example README. A temporary venv in one container applies to that environment.
+## 修复
 
-Use `wx-remote-gemini` to connect, `wx-detect-my-dfs` to confirm `MY_DFS` for the current session, and `wx-sync-to-gpu-servers` to sync.
-Edit source in the Mac workspace and treat the sync receiver as a copy. Explicitly activate the verified environment in each independent remote shell.
+AI 自审或收到独立评审结果后，核实并修复确认的问题，按需补充回归测试，复查改动后直接进入测试。若关键假设、需求或接口发生变化，回到制定方案阶段。
 
-```bash
-MYLWS_DIR="${MY_DFS:?set MY_DFS from the current Gemini session}/work/mylws"
-source "${MYLWS_VENV:?set the verified venv path}/bin/activate"
-cd "$MYLWS_DIR"
-export PYTHONPATH="$PWD:${PYTHONPATH:-}"
-command -v python
-python -c 'import sys; print(sys.executable, sys.prefix)'
-```
+## 测试
 
-Extend `PYTHONPATH` according to the actual import layout. Check whether `src/` or `tests/` exists before relying on either path. Ray workers must inherit the same interpreter, source paths, and required environment variables.
+按 [mylws-test](../mylws-test/SKILL.md) 选择能覆盖改动的最小测试集。文档改动做本地检查，Linux、CUDA 或通信行为在对应环境验证。若本次改动导致测试失败，AI 继续定位、修复并复测，直到通过或遇到无法自行解决的阻塞。
+
+## 提高可读性
+
+- 从首次阅读代码的角度检查命名、控制流和数据流，删除无用的分支、参数、抽象和注释。保持功能与数值正确性，重跑受影响的检查。
+- **非性能关键路径优先可读性**，无需为这一步专门运行 benchmark。
+- **性能关键路径**在本阶段开始前对已通过测试的版本运行 benchmark，改进后在相同条件下复测。累计性能损失必须小于 5%，否则调整或撤销导致性能下降的改动。没有实测时明确说明未验证。
+
+汇报结果、已执行的检查和验证局限。默认模式下按用户授权提交和推送。渐进式 PR 模式继续执行备份和拆分。
