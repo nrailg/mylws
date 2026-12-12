@@ -20,6 +20,8 @@ PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp.py
 在 `deterministic=True` 下的输出及 `dQ/dK/dV` 与未分片 FA3 逐元素一致。
 SWA 只用于独立测试，模型仍沿用 checkpoint 的 attention 配置。
 
+[单层 forward 吞吐测试](../examples/my_qwen3_moe/README.md)
+
 ## my_gemm
 
 `from my_gemm import my_gemm`，调用 `C = my_gemm(A, B)` 计算 `A @ B`。输入为同一 CUDA 设备上的 BF16 矩阵，形状分别为 `[M, K]` 和 `[K, N]`，输出为 `[M, N]`。三个维度均须大于零，支持非连续输入和尾块。
