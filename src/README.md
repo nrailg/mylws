@@ -53,6 +53,16 @@ with CEExchange(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=
 PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp_ceo.py
 ```
 
+[tile_ulysses_attention](my_qwen3_moe/cp_tile.py) 复用相同的输入和通信区，另需 TileLang 0.1.12。
+仅支持 CP2 forward。在 `torch.no_grad()` 下调用
+`tile_ulysses_attention(exchange, q, k, v, cu_seqlens, max_seqlen)`。
+[单个 attention kernel](myfa/ulysses_tile.py) 中的 CTA 只在读取对端数据时等待对应的 IN，
+直接把 O 的每一行写到 token owner。调用 stream 等待两个 rank 的 kernel 完成后再复制出独立的 O。
+
+```bash
+PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp_tile.py
+```
+
 [单层计时、显存与 CUDA trace](../examples/my_qwen3_moe/README.md)
 
 ## my_gemm

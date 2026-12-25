@@ -1,4 +1,4 @@
-"""在同一 CP2 group 内比较 NCCL 和 CE 多 stream 的 FA3 attention。"""
+"""在同一 CP2 group 内比较 NCCL、CE 多 stream 和 TileLang 单 kernel 的 attention。"""
 
 import argparse
 import os
@@ -81,9 +81,11 @@ def timeline(name: str, run: Step, directory: Path) -> None:
         interval = (event.time_range.start, event.time_range.end)
         if 'ptop' in label:
             peer.append(interval)
-        if 'flash' in label or 'fmha' in label:
+        if 'flash' in label or 'fmha' in label or 'attention_kernel' in label:
             attention.append(interval)
     assert attention and (name == 'nccl' or peer), f'Check profiler labels for {name}'
+    if name in ('tile', 'tile_wait'):
+        assert len(attention) == TRACE_ITERS and len(peer) == 6 * TRACE_ITERS
     common = active_us(peer) + active_us(attention) - active_us(peer + attention)
     print(
         f'{name} rank={rank} P2P={len(peer) / TRACE_ITERS:g} copies '
@@ -174,11 +176,21 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
                 window_size=args.window_size,
                 deterministic=args.backward,
             )
-            if groups == 2:
+            if groups == 2 and args.impl == 'ce':
                 cases['ce2_wait'] = partial(run, overlap=False)
             cases[f'ce{groups}'] = run
         if rank == 0:
             print(f'CE workspace per exchange {exchange.workspace_bytes / 2**20:.2f} MiB')
+
+        if args.impl == 'tile':
+            from my_qwen3_moe.cp_tile import tile_ulysses_attention
+
+            # 复用上面 ce2 的双组 workspace，轮换时沿用同一 epoch 序列。
+            tile = partial(
+                tile_ulysses_attention, exchange, q, k, v, cu, longest, window_size=args.window_size
+            )
+            cases['tile_wait'] = partial(tile, overlap=False)
+            cases['tile'] = tile
 
     # 使用完整 pack 的上游梯度，分别核对每个 rank 的 token shard。
     if args.backward:
@@ -201,9 +213,16 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
         for name, run in cases.items():
             actual = run()
             assert actual is not None, name
-            results = actual if args.backward else (actual,)
-            for x, y in zip(results, expected, strict=True):
-                torch.testing.assert_close(x, y[shard], rtol=0, atol=0)
+            if name in ('tile', 'tile_wait'):
+                torch.testing.assert_close(actual, ref[shard], rtol=0.02, atol=0.005)
+                if name == 'tile_wait':
+                    serial = actual
+                else:
+                    torch.testing.assert_close(actual, serial, rtol=0, atol=0)
+            else:
+                results = actual if args.backward else (actual,)
+                for x, y in zip(results, expected, strict=True):
+                    torch.testing.assert_close(x, y[shard], rtol=0, atol=0)
 
     check()
     if args.impl == 'sglang':
@@ -233,7 +252,7 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--impl', choices=('sglang', 'ce'), default='ce')
+    parser.add_argument('--impl', choices=('sglang', 'ce', 'tile'), default='ce')
     parser.add_argument(
         '--backward', action='store_true', help='Measure forward and backward together'
     )
