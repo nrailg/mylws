@@ -21,6 +21,10 @@ if TYPE_CHECKING:
     from .para import ParaMeshes
 
 
+# CP1 和 Ulysses 使用相同的 varlen backend。
+FLASH_ATTN_IMPLEMENTATION = 'flash_attention_3'
+
+
 def chunk_data_for_dp_cp(
     input_ids: torch.Tensor,
     labels: torch.Tensor,
@@ -118,13 +122,14 @@ def _ulysses_attention_forward(
         cu_seq_lens_k=cu_seq_lens_k,
         max_length_q=max_length_q,
         max_length_k=max_length_k,
-        attn_implementation='flash_attention_2',
+        attn_implementation=FLASH_ATTN_IMPLEMENTATION,
     )
     return _heads_to_tokens(output[0], cp_group).unsqueeze(0), None
 
 
 def patch_attn(model: 'Qwen3MoeForCausalLM', cp_mesh: 'DeviceMesh') -> None:
     """为 CP group 启用 Ulysses attention。"""
+    assert model.config.attention_dropout == 0, 'FlashAttention 3 requires zero attention dropout'
     cp_size = cp_mesh.size()
     if cp_size == 1:
         return

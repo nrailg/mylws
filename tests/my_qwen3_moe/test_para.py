@@ -1,6 +1,6 @@
 """用 Ray + pytest 对照 30B Qwen3 MoE 的 THD 并行布局（FSDP / HSDP / EP / CP）。
 
-各布局均使用 transformers==5.5.4 的 FlashAttention 2 varlen，校验 logits、loss 和 grad norm。
+各布局均使用 transformers==5.5.4 的 FlashAttention 3 varlen，校验 logits、loss 和 grad norm。
 用 test_para.sh 拉起两节点 16 卡 Ray 集群，每个 DP rank 对应一个 4096-token pack：
     bash tests/my_qwen3_moe/test_para.sh /path/to/Qwen3-30B-A3B
 """
@@ -517,7 +517,7 @@ def test_qwen3_moe_para(case: dict[str, Any], pytestconfig: pytest.Config) -> No
         }
 
         print(
-            f'Running FSDP baseline (BF16 FlashAttention 2 THD, DP={dp_size}, CP=1, '
+            f'Running FSDP baseline (BF16 FlashAttention 3 THD, DP={dp_size}, CP=1, '
             f'packed sequence lengths={packed_seq_lengths})',
             flush=True,
         )
