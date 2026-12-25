@@ -5,6 +5,7 @@ import os
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
+from functools import partial
 from itertools import accumulate
 from pathlib import Path
 
@@ -145,29 +146,39 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
         cases['sg1'] = lambda: state.pipelined_attention(q, k, v, attend, groups=1)
         cases['sg2'] = lambda: state.pipelined_attention(q, k, v, attend, groups=2)
     else:
-        from my_qwen3_moe.cp_ceo import CEUlysses
+        from my_qwen3_moe.ce_exchange import CEExchange
+        from my_qwen3_moe.cp_ceo import ce_ulysses_attention
 
         # ce1 用一个 head group，测量单组 CE 的表现。
         # ce2_wait 等全部输入传输完成，再依次执行两个 head group 的 attention。
         # ce2 中每个 head group 的输入就绪后，即可在各自的 CUDA stream 上执行 attention。
-        configs = [('ce1', 1, True), ('ce2_wait', 2, False), ('ce2', 2, True)]
-        for name, groups, overlap in configs:
-            runner = stack.enter_context(
-                CEUlysses(
+        for groups in (1, 2):
+            exchange = stack.enter_context(
+                CEExchange(
                     group,
                     local_tokens=tokens // 2,
                     q_heads=32,
                     kv_heads=4,
                     head_dim=128,
-                    groups=groups,
-                    overlap=overlap,
+                    num_groups=groups,
                 )
             )
-            cases[name] = lambda runner=runner: runner(
-                q, k, v, cu, longest, window_size=args.window_size, deterministic=args.backward
+            run = partial(
+                ce_ulysses_attention,
+                exchange,
+                q,
+                k,
+                v,
+                cu,
+                longest,
+                window_size=args.window_size,
+                deterministic=args.backward,
             )
+            if groups == 2:
+                cases['ce2_wait'] = partial(run, overlap=False)
+            cases[f'ce{groups}'] = run
         if rank == 0:
-            print(f'CE workspace per runner {runner.workspace_bytes / 2**20:.2f} MiB')
+            print(f'CE workspace per exchange {exchange.workspace_bytes / 2**20:.2f} MiB')
 
     # 使用完整 pack 的上游梯度，分别核对每个 rank 的 token shard。
     if args.backward:

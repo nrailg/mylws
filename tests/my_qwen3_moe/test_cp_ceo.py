@@ -8,7 +8,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from flash_attn_interface import flash_attn_varlen_func
 
-from my_qwen3_moe.cp_ceo import CEUlysses
+from my_qwen3_moe.ce_exchange import CEExchange
+from my_qwen3_moe.cp_ceo import ce_ulysses_attention
 
 
 def _check_groups(rank: int, groups: int, device: torch.device) -> None:
@@ -16,9 +17,9 @@ def _check_groups(rank: int, groups: int, device: torch.device) -> None:
     cu = torch.tensor([0, 1023, 4096], dtype=torch.int32, device=device)
     shard = slice(rank * 2048, (rank + 1) * 2048)
     generator = torch.Generator(device=device).manual_seed(42)
-    with CEUlysses(
-        dist.group.WORLD, local_tokens=2048, q_heads=32, kv_heads=4, head_dim=128, groups=groups
-    ) as runner:
+    with CEExchange(
+        dist.group.WORLD, local_tokens=2048, q_heads=32, kv_heads=4, head_dim=128, num_groups=groups
+    ) as exchange:
         # 两次 forward 用不同的输入，先保留两份计算图，再按原顺序 backward。
         pending = []
         for window in (None, 512):
@@ -30,8 +31,15 @@ def _check_groups(rank: int, groups: int, device: torch.device) -> None:
             ]
             local = [t[shard].detach().clone().requires_grad_() for t in full]
             with torch.no_grad():
-                inference = runner(*local, cu, 3073, window_size=window)
-            out = runner(*local, cu, 3073, window_size=window, deterministic=True)
+                inference = ce_ulysses_attention(exchange, *local, cu, 3073, window_size=window)
+            out = ce_ulysses_attention(
+                exchange,
+                *local,
+                cu,
+                3073,
+                window_size=window,
+                deterministic=True,
+            )
             pending.append((window, full, local, out, inference))
 
         checks = []
@@ -53,6 +61,24 @@ def _check_groups(rank: int, groups: int, device: torch.device) -> None:
             ref_grads = torch.autograd.grad(ref, full, grad.contiguous())
             grads = torch.autograd.grad(out, local, grad[shard])
             checks.append((window, (inference, out, *grads), (ref, ref, *ref_grads)))
+
+        # 串行和重叠调度共用通信区，第二层直接消费第一层的输出。
+        _, full, local, _, _ = pending[0]
+        q, k, v = full
+        first = ce_ulysses_attention(exchange, *local, cu, 3073, deterministic=True, overlap=False)
+        second = ce_ulysses_attention(exchange, first, *local[1:], cu, 3073, deterministic=True)
+        ref_first = flash_attn_varlen_func(
+            q, k, v, cu, cu, 3073, 3073, causal=True, deterministic=True
+        )
+        ref_second = flash_attn_varlen_func(
+            ref_first, k, v, cu, cu, 3073, 3073, causal=True, deterministic=True
+        )
+        upstream = torch.randn(ref_second.shape, device=device, dtype=q.dtype, generator=generator)
+        two_grads = torch.autograd.grad(second, local, upstream[shard])
+        ref_two_grads = torch.autograd.grad(ref_second, full, upstream)
+        torch.testing.assert_close(second, ref_second[shard], rtol=0, atol=0)
+        for actual_grad, ref_grad in zip(two_grads, ref_two_grads, strict=True):
+            torch.testing.assert_close(actual_grad, ref_grad[shard], rtol=0, atol=0)
 
         # 后一次 backward 也不能覆盖前一次返回的梯度。
         for window, actual, expected in checks:
@@ -79,13 +105,13 @@ def _worker(rank: int, init_method: str) -> None:
         # 初始化失败路径：两个 rank 分别用 groups=1 和 groups=2。
         # 即使通信区大小相同，flag 布局也不同，双方都应在发布信号前报错。
         with pytest.raises(AssertionError, match='layout differs'):
-            CEUlysses(
+            CEExchange(
                 dist.group.WORLD,
                 local_tokens=2048,
                 q_heads=32,
                 kv_heads=4,
                 head_dim=128,
-                groups=rank + 1,
+                num_groups=rank + 1,
             )
 
         # 正常路径：两个 rank 使用相同的 groups，分别验证单组和双组的输出、梯度及 buffer 复用。

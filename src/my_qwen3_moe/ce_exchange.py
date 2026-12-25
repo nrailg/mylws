@@ -46,8 +46,6 @@ class _Buffers:
 class CEExchange:
     """固定 CP group 和 THD 形状的 BF16 通信区。用 with 管理，两端在同一调用流上按序执行。"""
 
-    # TODO GPT 坏设计，不应该继承，应该组合。
-
     def __init__(
         self,
         group: dist.ProcessGroup,
@@ -56,34 +54,35 @@ class CEExchange:
         q_heads: int,
         kv_heads: int,
         head_dim: int,
-        groups: int = 2,
+        num_groups: int = 2,
     ) -> None:
         self.group = group
         self.rank, self.world = group.rank(), group.size()
         self.device = torch.device('cuda', torch.cuda.current_device())
         # 对齐后的 buffer 大小相同也可能使用不同的 flag 偏移。先在所有 rank 上核对布局。
         layout = torch.tensor(
-            [local_tokens, q_heads, kv_heads, head_dim, groups], device=self.device
+            [local_tokens, q_heads, kv_heads, head_dim, num_groups], device=self.device
         )
         layouts = layout.new_empty((self.world, layout.numel()))
         dist.all_gather_single(layouts, layout, group=group)
         assert torch.equal(layouts, layout.expand_as(layouts)), 'CE layout differs across ranks'
         assert self.world > 1 and local_tokens > 0 and head_dim == 128
         assert q_heads > 0 and kv_heads > 0 and q_heads % kv_heads == 0
-        assert groups > 0 and kv_heads % (self.world * groups) == 0, (
+        assert num_groups > 0 and kv_heads % (self.world * num_groups) == 0, (
             'Each group needs whole KV heads'
         )
-        self.groups = groups
+        self.num_groups = num_groups
         self.local_tokens, self.head_dim = local_tokens, head_dim
         self.q_heads, self.kv_heads = q_heads, kv_heads
         self.peers = [p for p in range(self.world) if p != self.rank]
         self.main = torch.cuda.current_stream()
         self.transfer = torch.cuda.Stream()
+        self.compute_streams = [torch.cuda.Stream() for _ in range(num_groups)]
         self.epoch = 0
         self.closed = False
 
         heads = (q_heads, kv_heads, kv_heads, q_heads)
-        flag_bytes = 4 * self.world * (1 + 2 * groups)
+        flag_bytes = 4 * self.world * (1 + 2 * num_groups)
         elements = ((flag_bytes + 127) // 128) * 64 + local_tokens * sum(heads) * head_dim
         self.buffer = symm_mem.empty(elements, device=self.device, dtype=torch.bfloat16)
         self.buffer.zero_()
@@ -93,7 +92,7 @@ class CEExchange:
             _Buffers(
                 self.handle.get_buffer(p, (elements,), torch.bfloat16),
                 self.world,
-                groups,
+                num_groups,
                 heads,
                 local_tokens,
                 head_dim,
@@ -136,17 +135,17 @@ class CEExchange:
         (status,) = driver.cuStreamWaitValue32(stream.cuda_stream, address, self.epoch, 0)
         assert status == 0, status
 
-    def _check_pack(
+    def check_pack(
         self, cu_seqlens: torch.Tensor, max_seqlen: int, window_size: int | None
     ) -> None:
-        # metadata 的值由 pack 生成端保证，热路径不读回 GPU tensor。
+        """检查 metadata 的布局，前缀和值由 pack 生成端保证。"""
         assert cu_seqlens.device == self.device and cu_seqlens.dtype == torch.int32
         assert cu_seqlens.ndim == 1 and cu_seqlens.is_contiguous()
         assert cu_seqlens.numel() >= 2 and 0 < max_seqlen <= self.world * self.local_tokens
         assert window_size is None or window_size > 0
 
-    def _begin(self, inputs: Tensors, *, backward: bool = False) -> Tensors:
-        # 交换前逐项检查实际 tensor，避免裸 peer copy 使用错误的 pitch 或越界。
+    def begin(self, inputs: Tensors, *, backward: bool = False) -> Tensors:
+        """提交本轮输入交换。消费各组数据前需在对应 stream 上等待输入就绪。"""
         assert not self.closed and torch.cuda.current_stream() == self.main
         assert not torch.cuda.is_current_stream_capturing(), 'CE epochs require eager execution'
         parts = slice(3, 4) if backward else slice(0, 3)
@@ -166,12 +165,12 @@ class CEExchange:
 
         # 本 rank 的 token 行按来源 rank 写入 peer，按组发出 IN。
         rows = slice(self.rank * self.local_tokens, (self.rank + 1) * self.local_tokens)
-        for g in range(self.groups):
+        for g in range(self.num_groups):
             for p in self.peers:
                 if g == 0:
                     self._wait(self.transfer, p, 0)
                 for x, dst in zip(inputs, self.buffers[p].gathered[parts]):
-                    width = dst.size(1) // self.groups
+                    width = dst.size(1) // self.num_groups
                     src_head = p * dst.size(1) + g * width
                     _copy_rows(
                         self.transfer,
@@ -187,10 +186,35 @@ class CEExchange:
             dst[rows].copy_(x[:, start : start + dst.size(1)])
         return received
 
-    def _finish(self, outputs: Tensors, *, signals: int) -> Tensors:
-        # 发送源可释放，所有 peer 的输出也已落在本地。返回值不能与下次调用共用 storage。
+    def wait_input(self, stream: torch.cuda.Stream, g: int) -> None:
+        """各 peer 按组顺序发布 IN，等待最后一组即可覆盖全部输入。"""
+        for p in self.peers:
+            self._wait(stream, p, 1 + g)
+
+    def send_group(
+        self, stream: torch.cuda.Stream, g: int, result: Tensors, *, backward: bool
+    ) -> None:
+        """在计算 stream 上回传一组结果，并通知各 peer。"""
+        target = slice(0, 3) if backward else slice(3, 4)
+        rows = self.local_tokens
+        # 每个 peer 取回自己的 token 行，写到该组拥有的 head 列。
+        for p in (*self.peers, self.rank):
+            for x, dst in zip(result, self.buffers[p].local[target], strict=True):
+                start = (self.rank * self.num_groups + g) * x.size(1)
+                columns = dst[:, start : start + x.size(1)]
+                source = x[p * rows : (p + 1) * rows]
+                if p == self.rank:
+                    columns.copy_(source)
+                else:
+                    _copy_rows(stream, columns, source)
+            if p != self.rank:
+                self._signal(stream, p, 1 + self.num_groups + g)
+
+    def finish(self, *, backward: bool) -> Tensors:
+        """在主 stream 上等待发送和接收完成，返回不与下轮共用 storage 的结果。"""
         self.main.wait_stream(self.transfer)
         for p in self.peers:
-            for g in range(signals):
-                self._wait(self.main, p, 1 + self.groups + g)
-        return tuple(t.clone() for t in outputs)
+            for g in range(self.num_groups):
+                self._wait(self.main, p, 1 + self.num_groups + g)
+        target = slice(0, 3) if backward else slice(3, 4)
+        return tuple(t.clone() for t in self.buffers[self.rank].local[target])

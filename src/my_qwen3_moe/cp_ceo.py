@@ -7,91 +7,61 @@ import torch
 from flash_attn_interface import _flash_attn_backward, flash_attn_varlen_func
 from torch.autograd.function import once_differentiable
 
-from .ce_exchange import CEExchange, Tensors, _copy_rows
+from .ce_exchange import CEExchange, Tensors
 
 
-class CEUlysses(CEExchange):
-    """单机 packed causal attention，输入和输出均为本地 [T/P, H, D]。"""
+def ce_ulysses_attention(
+    exchange: CEExchange,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    *,
+    window_size: int | None = None,
+    deterministic: bool = False,
+    overlap: bool = True,
+) -> torch.Tensor:
+    """对本地 [T/P, H, D] 计算 packed causal attention。overlap=False 时逐组串行执行。"""
+    exchange.check_pack(cu_seqlens, max_seqlen, window_size)
+    window = (-1, -1) if window_size is None else (window_size - 1, 0)
+    train = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))
+    return _Attention.apply(
+        exchange, q, k, v, cu_seqlens, max_seqlen, window, deterministic, overlap, train
+    )
 
-    def __init__(
-        self,
-        group: torch.distributed.ProcessGroup,
-        *,
-        local_tokens: int,
-        q_heads: int,
-        kv_heads: int,
-        head_dim: int,
-        groups: int = 2,
-        overlap: bool = True,
-    ) -> None:
-        super().__init__(
-            group,
-            local_tokens=local_tokens,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            head_dim=head_dim,
-            groups=groups,
-        )
-        self.overlap = overlap
-        self.streams = [torch.cuda.Stream() for _ in range(groups)]
 
-    def __call__(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: int,
-        *,
-        window_size: int | None = None,
-        deterministic: bool = False,
-    ) -> torch.Tensor:
-        """使用完整 pack 的 metadata。各 rank 的调用和反向顺序须一致，直至退出 with。"""
-        self._check_pack(cu_seqlens, max_seqlen, window_size)
-        window = (-1, -1) if window_size is None else (window_size - 1, 0)
-        train = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))
-        return _Attention.apply(self, q, k, v, cu_seqlens, max_seqlen, window, deterministic, train)
-
-    def _pipeline(
-        self, inputs: Tensors, compute: Callable[..., Tensors], *, backward: bool
-    ) -> Tensors:
-        # 反向交换方向对称：dO 按 head 聚合，FA3 backward 的 dQ/dK/dV 按 token 发回。
-        received = self._begin(inputs, backward=backward)
-        target = slice(0, 3) if backward else slice(3, 4)
-        rows = self.local_tokens
-        # 串行对照仍切相同的组，等待全部入站及出站 QKV/dO 后逐组计算并回传。
-        if not self.overlap:
-            self.main.wait_stream(self.transfer)
-        for g, stream in enumerate(self.streams):
-            dependency = self.main if self.overlap or g == 0 else self.streams[g - 1]
-            stream.wait_stream(dependency)
-            with torch.cuda.stream(stream):
-                for p in self.peers:
-                    self._wait(stream, p, 1 + g if self.overlap else self.groups)
-                block = tuple(t.chunk(self.groups, dim=1)[g] for t in received)
-                result = compute(g, *block)
-                # 每个 peer 取回自己的 token 行，写到该组拥有的 head 列。
-                for p in (*self.peers, self.rank):
-                    for x, dst in zip(result, self.buffers[p].local[target], strict=True):
-                        start = (self.rank * self.groups + g) * x.size(1)
-                        columns = dst[:, start : start + x.size(1)]
-                        source = x[p * rows : (p + 1) * rows]
-                        if p == self.rank:
-                            columns.copy_(source)
-                        else:
-                            _copy_rows(stream, columns, source)
-                    if p != self.rank:
-                        self._signal(stream, p, 1 + self.groups + g)
-        for stream in self.streams:
-            self.main.wait_stream(stream)
-        return self._finish(self.buffers[self.rank].local[target], signals=self.groups)
+def _pipeline(
+    exchange: CEExchange,
+    inputs: Tensors,
+    compute: Callable[..., Tensors],
+    *,
+    backward: bool,
+    overlap: bool,
+) -> Tensors:
+    # forward 按 head 聚合 QKV、按 token 发回 O，backward 则聚合 dO、发回 dQKV。
+    received = exchange.begin(inputs, backward=backward)
+    streams = exchange.compute_streams
+    if not overlap:
+        exchange.main.wait_stream(exchange.transfer)
+    for g, stream in enumerate(streams):
+        # 串行对照等所有输入就绪，再依次执行每组计算和回传。
+        stream.wait_stream(exchange.main if overlap or g == 0 else streams[g - 1])
+        with torch.cuda.stream(stream):
+            exchange.wait_input(stream, g if overlap else exchange.num_groups - 1)
+            block = tuple(t.chunk(exchange.num_groups, dim=1)[g] for t in received)
+            result = compute(g, *block)
+            exchange.send_group(stream, g, result, backward=backward)
+    for stream in streams:
+        exchange.main.wait_stream(stream)
+    return exchange.finish(backward=backward)
 
 
 class _Attention(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx: Any,
-        runner: CEUlysses,
+        exchange: CEExchange,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -99,6 +69,7 @@ class _Attention(torch.autograd.Function):
         longest: int,
         window: tuple[int, int],
         deterministic: bool,
+        overlap: bool,
         train: bool,
     ) -> torch.Tensor:
         saved = []
@@ -126,10 +97,11 @@ class _Attention(torch.autograd.Function):
                 return (out,)
             return (result,)
 
-        (output,) = runner._pipeline((q, k, v), attend, backward=False)
+        (output,) = _pipeline(exchange, (q, k, v), attend, backward=False, overlap=overlap)
         if train:
             ctx.save_for_backward(cu, *saved)
-            ctx.runner = runner
+            ctx.exchange = exchange
+            ctx.overlap = overlap
             ctx.longest = longest
             ctx.window = window
             ctx.deterministic = deterministic
@@ -166,5 +138,7 @@ class _Attention(torch.autograd.Function):
             )
             return dq, dk, dv
 
-        grads = ctx.runner._pipeline((grad.contiguous(),), backward_group, backward=True)
-        return None, *grads, None, None, None, None, None
+        grads = _pipeline(
+            ctx.exchange, (grad.contiguous(),), backward_group, backward=True, overlap=ctx.overlap
+        )
+        return (None, *grads, None, None, None, None, None, None)

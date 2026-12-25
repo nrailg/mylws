@@ -22,17 +22,18 @@ SWA 只用于独立测试，模型仍沿用 checkpoint 的 attention 配置。
 
 ### 独立 CE 实验
 
-[CEUlysses](my_qwen3_moe/cp_ceo.py) 用 FA3 计算每组完整的 GQA heads。
+[ce_ulysses_attention](my_qwen3_moe/cp_ceo.py) 用 FA3 计算每组完整的 GQA heads。
 [CEExchange](my_qwen3_moe/ce_exchange.py) 在同机 GPU 间通过 symmetric memory 和
 `cudaMemcpy2DAsync` 交换 head slice，`cuStreamWriteValue32` / `cuStreamWaitValue32` 通知对端。
 每轮先等对端允许复用 buffer，再按组发布输入到达和结果返回信号。不同轮次使用递增的 epoch。
 一阶 backward 交换 dO，调用 FA3 的 `_flash_attn_backward`，再把 dQ/dK/dV 按 token 发回。
 
 ```python
-from my_qwen3_moe.cp_ceo import CEUlysses
+from my_qwen3_moe.ce_exchange import CEExchange
+from my_qwen3_moe.cp_ceo import ce_ulysses_attention
 
-with CEUlysses(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=128, groups=2) as cp:
-    out = cp(q, k, v, cu_seqlens, max_seqlen, deterministic=True)
+with CEExchange(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=128) as exchange:
+    out = ce_ulysses_attention(exchange, q, k, v, cu_seqlens, max_seqlen, deterministic=True)
     out.backward(dout)
 ```
 
@@ -42,6 +43,8 @@ with CEUlysses(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=1
 - 各 rank 使用相同的完整 pack metadata。`cu_seqlens` 是从 0 到 T 递增的 CUDA int32 前缀和，
   `max_seqlen` 是最长文档长度。调用者保证值正确，热路径不读回 GPU 检查。默认 full causal，
   `window_size` 包含当前 token。
+- 同形状的各层可顺序复用同一个 `CEExchange` 的 buffer 和 stream。将 `with` 放在训练循环外，
+  每次调用可用 `overlap=False` 切换到串行调度。
 - 仅支持 eager。各 rank 在创建实例的 stream 上以相同顺序调用 forward 和 backward，并在退出
   `with` 前完成反向。返回的 tensor 独立于复用的 workspace。若某个 rank 提前退出，其余 rank
   的设备端 wait 不会自动超时，需由分布式 launcher 一起终止。
