@@ -18,6 +18,7 @@ Lightweight implementations and examples for personal learning.
 - [CUDA Graph with autograd](examples/cuda_graph_autograd/README.md) captures a single function inside an eager training loop.
 - [Stream + Event sliding-window prefetch](examples/stream_event_prefetch/README.md) overlaps pinned H2D weight transfers with GPU compute using a fixed ring buffer and `CUDAEvent` backpressure.
 - [CuTe C++ basics](examples/cute/README.md) covers Layout, Tensor, slicing, tiling, thread partition, layout algebra, CUDA SGEMM, and Hopper WGMMA with TMA.
+- [1D TMA double buffering](examples/tma/README.md) compares one and two shared memory buffers with adjustable FP32 compute.
 - [Ray + NIXL communication](examples/ray_nixl/README.md): Transfer GPU tensors between two actors using `ray.put` / `ray.get`.
 - [TQ as KV](examples/tq/README.md): Read and write tensors by sample key and field name.
 - [Mooncake quickstart](examples/mooncake/README.md): Master setup, Store KV reads and writes, and memory transfers with Transfer Engine.
