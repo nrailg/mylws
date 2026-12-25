@@ -59,7 +59,7 @@ NCCL 2.29.7、FA2 2.8.3、FA3 3.0.1。以下 8 组均通过各自 backend 的输
 `--trace-dir` 保存单独预排队的 CUDA trace，每卡取 5 次 P2P copy 与 attention kernel 的区间交集均值。
 FA3 的 kernel 数包含 varlen 准备工作。交集不能直接换算成 wall time 的节省量。
 
-同一双卡环境，另用 cuda-bindings 13.4.4、Triton 3.7.1。
+同一双卡环境，另用 cuda-bindings 13.4.4、Triton 3.7.1、TileLang 0.1.12。
 以下命令演示 32768 SWA 512。将 `--seq-lengths` 改为 `1023 3073` 可测短 pack，
 去掉 `--window-size 512` 可测 full causal。每组先核对输出，再单独计时。
 日志及 trace 位于 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-20261212-1337/`。
@@ -123,3 +123,33 @@ FA3 各路径的 O 与未分片 FA3 逐元素相同，带反向时也逐元素�
 SWA 的 copy 与 FA3 交集从串行的 0 增至约 173 μs。
 每个 CE 实例每卡常驻 288 MiB。`ce2` 的临时峰值为 forward 192 MiB、前反向 742 MiB，
 NCCL 对应为 544 和 1031 MiB。计入常驻区后两者的前反向峰值接近。
+
+### CE + TileLang
+
+[tile_ulysses_attention](../../src/my_qwen3_moe/cp_tile.py) 只测 forward，每轮 20 次。
+`tile_wait` 先等待全部输入交换完成，`tile` 在 CTA 中按需等待，二者调用同一个 attention kernel。
+Q/K/V 仍由 CE 搬运，SM 在 epilogue 直接写回 O。
+
+```bash
+PYTHONPATH=src torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py --impl tile --seq-lengths 32768 --window-size 512 --iters 20 --trace-dir outputs/ce-tile
+```
+
+两种调度的输出逐元素相同，与未分片 FA3 按 `rtol=0.02, atol=0.005` 对照通过。
+另测单 token 文档、跨 rank 的 tile、窗口 127 和相邻文档的 V 含 NaN 时的隔离。
+当前 `ce2`、`tile_wait` 和 `tile` 顺序复用同一个双组 `CEExchange`。双卡复测覆盖
+`1023+3073` SWA 512 和 32768 full causal，每次 TileLang forward 均观察到 6 次 P2P copy
+和 1 个 attention kernel。复测日志见 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-refactor-11f9600f/review5.log`。
+
+下表为共享 workspace 重构前的同轮耗时（ms），最后一列按 `tile_wait / tile - 1` 计算。
+
+| Pack | Attention | NCCL | ce1 | ce2 | tile_wait | tile | CTA 按需等待 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1023+3073 | Full | 1.092 | 0.485 | 0.686 | 0.527 | 0.494 | +6.8% |
+| 1023+3073 | SWA 512 | 1.074 | 0.399 | 0.654 | 0.295 | 0.262 | +12.3% |
+| 32768 | Full | 32.221 | 31.615 | 31.460 | 31.526 | 31.444 | +0.3% |
+| 32768 | SWA 512 | 2.628 | 2.047 | 1.867 | 1.865 | 1.811 | +3.0% |
+
+32768 SWA 512 每卡每次 6 个 P2P copy 共 80 MiB，另有 64 MiB 的 O 由 SM 直接写给 peer。
+trace 中每次只有一个 attention kernel，仍有本地 copy。kernel 与 CE 的交集约 90–101 μs，
+包含 CTA 轮询。常驻区 288 MiB，临时峰值 128 MiB。
+`tile` 比本轮 `ce2` 吞吐高 3.1%。32768 full causal 两者差距小于 0.1%。
