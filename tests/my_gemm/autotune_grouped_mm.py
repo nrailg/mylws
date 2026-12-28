@@ -1,0 +1,47 @@
+"""离线测量 Hopper grouped GEMM 的 tile 配置，正常调用时不做 autotune。"""
+
+from itertools import product
+
+import tilelang
+import torch
+from grouped_mm_cases import SHAPES, check, make_inputs, ref_c, ref_da, ref_db
+
+from my_gemm.grouped_mm import _grouped_k_hopper, _grouped_m_hopper
+
+# (BM, BN, BK, stages)。为各阶段输入和输出 tile 预留 shared memory。
+CONFIGS = [
+    {'config': (bm, bn, bk, stages)}
+    for bm, bn, bk, stages in product((64, 128), (128, 256), (32, 64), (3, 4))
+    if 2 * ((bm + bn) * bk * stages + bm * bn) <= 224 * 1024
+]
+
+
+def _tune(m: int, k: int, n: int) -> None:
+    a, b, dc, offs = make_inputs(m, k, n)
+
+    for op, kernel, inputs, args, ref in (
+        ('C', _grouped_m_hopper, (a, b, offs), (False,), ref_c),
+        ('dA', _grouped_m_hopper, (dc, b, offs), (True,), ref_da),
+        ('dB', _grouped_k_hopper, (a, dc, offs), (), ref_db),
+    ):
+        # 随机生成的 offs 不能表示有效分组，显式传入本轮的输入。
+        tuner = tilelang.autotune(
+            configs=CONFIGS,
+            supply_prog=lambda params, inputs=inputs: inputs,
+            ref_prog=ref,
+            rtol=1 / 128,
+            atol=5e-4,
+            max_mismatched_ratio=0,
+            warmup=5,
+            rep=30,
+        )(kernel)
+        best = tuner.compile(*inputs, *args)
+        check(best(*inputs), ref(*inputs))
+        print(f'Best {op:2} {m:5} {k:4} {n:4} {best.config["config"]} {best.latency:.4f} ms')
+
+
+if __name__ == '__main__':
+    assert torch.cuda.get_device_capability() == (9, 0)
+    torch.manual_seed(123)
+    for m, k, n in SHAPES:
+        _tune(m, k, n)
