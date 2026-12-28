@@ -1,5 +1,7 @@
 """用单个 TileLang kernel 消费 CE 到达信号，直接向 token owner 写回 O。"""
 
+import math
+
 import torch
 
 from myfa.myfa_varlen_cp_ceo_ulysses import make_ulysses_kernel
@@ -22,15 +24,15 @@ def attn_cp_ceo_ulysses_tl(
     assert not (torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))), 'Forward only'
     exchange.check_pack(cu_seqlens, max_seqlen, window_size)
     kernel = make_ulysses_kernel(
-        exchange.world * exchange.local_tokens,
-        exchange.q_heads,
-        exchange.kv_heads,
-        exchange.head_dim,
         exchange.rank,
         exchange.world,
         exchange.num_groups,
-        window_size,
-        single_sequence=cu_seqlens.numel() == 2,
+        exchange.local_tokens,
+        exchange.q_heads // exchange.world,
+        exchange.kv_heads // exchange.world,
+        exchange.head_dim,
+        scaling=1.0 / math.sqrt(exchange.head_dim),
+        window_size=window_size,
     )
     received = exchange.begin((q, k, v))
     mine = exchange.buffers[exchange.rank]
@@ -38,5 +40,7 @@ def attn_cp_ceo_ulysses_tl(
         exchange.main.wait_stream(exchange.transfer)
         # peer 在同一 transfer stream 上依次发布各组 IN。
         exchange.wait_input(exchange.main, exchange.num_groups - 1)
-    kernel(*received, cu_seqlens, max_seqlen, mine.flags, exchange.epoch, exchange.out_ptrs)
+    kernel(
+        *received, cu_seqlens, cu_seqlens, max_seqlen, mine.flags, exchange.epoch, exchange.out_ptrs
+    )
     return exchange.finish_direct()

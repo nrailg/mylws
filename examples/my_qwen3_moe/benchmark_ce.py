@@ -81,9 +81,14 @@ def timeline(name: str, run: Step, directory: Path, groups: int) -> None:
         interval = (event.time_range.start, event.time_range.end)
         if 'ptop' in label:
             peer.append(interval)
-        if 'flash' in label or 'fmha' in label or 'attention_kernel' in label:
+        if (
+            'flash' in label
+            or 'fmha' in label
+            or 'attention_kernel' in label
+            or 'kernel_kernel' in label
+        ):
             attention.append(interval)
-    assert attention and (name == 'nccl' or peer), f'Check profiler labels for {name}'
+    assert attention and (name in ('nccl', 'nccl_tl') or peer), f'Check profiler labels for {name}'
     if name in ('tl', 'tl_wait'):
         copies = 3 * groups * (dist.get_world_size() - 1)
         assert len(attention) == TRACE_ITERS and len(peer) == copies * TRACE_ITERS
@@ -135,13 +140,23 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
             deterministic=args.backward,
         )
 
+    nccl_attention = attend
+    if args.impl == 'tl':
+        from myfa.myfa_varlen_sw_sinks import myfa_varlen_sw_sinks_forward
+
+        def nccl_attention(q, k, v):
+            out, _ = myfa_varlen_sw_sinks_forward(
+                q, k, v, cu, cu, longest, window_size=args.window_size
+            )
+            return out
+
     def nccl():
         received = [tokens_to_heads(x, group) for x in (q, k, v)]
         q_all, k_all, v_all = (wait_tensor(x) for x in received)
-        return wait_tensor(heads_to_tokens(attend(q_all, k_all, v_all), group))
+        return wait_tensor(heads_to_tokens(nccl_attention(q_all, k_all, v_all), group))
 
     # nccl 作为性能基线，通过 all_to_all_single 交换 Q/K/V 和 attention 输出。
-    cases = {'nccl': nccl}
+    cases = {'nccl_tl' if args.impl == 'tl' else 'nccl': nccl}
     if args.impl == 'sglang':
         from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
             IpcA2AMultiState,
@@ -157,6 +172,8 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
         from my_qwen3_moe.ce_exchange import CEExchange
         from my_qwen3_moe.cp_ceo import attn_cp_ceo_ulysses
 
+        if args.impl == 'tl':
+            group_counts = [max(group_counts)]
         # ce1 用一个 head group，测量单组 CE 的表现。
         # ce2_wait 等全部输入传输完成，再依次执行两个 head group 的 attention。
         # ce2 中每个 head group 的输入就绪后，即可在各自的 CUDA stream 上执行 attention。
@@ -171,6 +188,8 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
                     num_groups=groups,
                 )
             )
+            if args.impl == 'tl':
+                continue
             run = partial(
                 attn_cp_ceo_ulysses,
                 exchange,
@@ -219,11 +238,11 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
         for name, run in cases.items():
             actual = run()
             assert actual is not None, name
-            if name in ('tl', 'tl_wait'):
+            if name in ('tl', 'tl_wait', 'nccl_tl'):
                 torch.testing.assert_close(actual, ref[shard], rtol=0.02, atol=0.005)
                 if name == 'tl_wait':
                     serial = actual
-                else:
+                elif name == 'tl':
                     torch.testing.assert_close(actual, serial, rtol=0, atol=0)
             else:
                 results = actual if args.backward else (actual,)
