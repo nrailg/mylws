@@ -54,11 +54,13 @@ class CEExchange:
         q_heads: int,
         kv_heads: int,
         head_dim: int,
-        num_groups: int = 2,
+        num_groups: int | None = None,
     ) -> None:
         self.group = group
         self.rank, self.world = group.rank(), group.size()
         self.device = torch.device('cuda', torch.cuda.current_device())
+        if num_groups is None:
+            num_groups = 2 if kv_heads % (2 * self.world) == 0 else 1
         # 对齐后的 buffer 大小相同也可能使用不同的 flag 偏移。先在所有 rank 上核对布局。
         layout = torch.tensor(
             [local_tokens, q_heads, kv_heads, head_dim, num_groups], device=self.device
@@ -99,6 +101,10 @@ class CEExchange:
             )
             for p in range(self.world)
         ]
+        # 按 CP group 内的 rank 缓存 O 的映射地址，避免在每次 forward 构造指针表。
+        self.out_ptrs = torch.tensor(
+            [buf.local[3].data_ptr() for buf in self.buffers], dtype=torch.int64, device=self.device
+        )
         # 所有 rank 清零完成后，peer 才能发布第一轮信号。
         self.main.synchronize()
         dist.barrier(group=group)

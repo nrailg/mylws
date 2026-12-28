@@ -22,7 +22,7 @@ SWA 只用于独立测试，模型仍沿用 checkpoint 的 attention 配置。
 
 ### 独立 CE 实验
 
-[ce_ulysses_attention](my_qwen3_moe/cp_ceo.py) 用 FA3 计算每组完整的 GQA heads。
+[attn_cp_ceo_ulysses](my_qwen3_moe/cp_ceo.py) 用 FA3 计算每组完整的 GQA heads。
 [CEExchange](my_qwen3_moe/ce_exchange.py) 在同机 GPU 间通过 symmetric memory 和
 `cudaMemcpy2DAsync` 交换 head slice，`cuStreamWriteValue32` / `cuStreamWaitValue32` 通知对端。
 每轮先等对端允许复用 buffer，再按组发布输入到达和结果返回信号。不同轮次使用递增的 epoch。
@@ -30,16 +30,17 @@ SWA 只用于独立测试，模型仍沿用 checkpoint 的 attention 配置。
 
 ```python
 from my_qwen3_moe.ce_exchange import CEExchange
-from my_qwen3_moe.cp_ceo import ce_ulysses_attention
+from my_qwen3_moe.cp_ceo import attn_cp_ceo_ulysses
 
 with CEExchange(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=128) as exchange:
-    out = ce_ulysses_attention(exchange, q, k, v, cu_seqlens, max_seqlen, deterministic=True)
+    out = attn_cp_ceo_ulysses(exchange, q, k, v, cu_seqlens, max_seqlen, deterministic=True)
     out.backward(dout)
 ```
 
 - 需要同机 P2P、NCCL ProcessGroup、PyTorch symmetric memory、`cuda.bindings` 和 FA3 3.0.1。
   初始化前绑定当前 GPU。各 rank 等长切分 token，BF16 输入为本地 `[T/P, H, 128]`，每行 head 和 D 连续。
-  KV head 数必须是 `P × groups` 的整数倍，例如 CP2 可用 1 或 2 组。
+  CP size `P > 1`，KV head 数必须是 `P × num_groups` 的整数倍。默认能分两组就用两组，否则用一组。
+  例如 4 个 KV heads 在 CP2 上可用 1 或 2 组，在 CP4 上只能用 1 组。
 - 各 rank 使用相同的完整 pack metadata。`cu_seqlens` 是从 0 到 T 递增的 CUDA int32 前缀和，
   `max_seqlen` 是最长文档长度。调用者保证值正确，热路径不读回 GPU 检查。默认 full causal，
   `window_size` 包含当前 token。
@@ -53,13 +54,15 @@ with CEExchange(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=
 PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp_ceo.py
 ```
 
-[tile_ulysses_attention](my_qwen3_moe/cp_ceo_tl.py) 复用相同的输入和通信区，另需 TileLang 0.1.12。
-仅支持 CP2 forward。在 `torch.no_grad()` 下调用
-`tile_ulysses_attention(exchange, q, k, v, cu_seqlens, max_seqlen)`。
-[单个 attention kernel](myfa/myfa_cp_ceo_ulysses.py) 中的 CTA 只在读取对端数据时等待对应的 IN，
-直接把 O 的每一行写到 token owner。调用 stream 等待两个 rank 的 kernel 完成后再复制出独立的 O。
+[attn_cp_ceo_ulysses_tl](my_qwen3_moe/cp_ceo_tl.py) 复用相同的输入和通信区，另需 TileLang 0.1.12。
+仅支持 forward。在 `torch.no_grad()` 下调用
+`attn_cp_ceo_ulysses_tl(exchange, q, k, v, cu_seqlens, max_seqlen)`。
+[单个 attention kernel](myfa/myfa_varlen_cp_ceo_ulysses.py) 中的 CTA 只在读取对端数据时等待对应的 IN，
+直接把 O 的每一行写到 token owner。调用 stream 等待所有 peer 写完再复制出独立的 O。
 
 ```bash
+# 完整测试需要 4 张 GPU。CP3 使用 6 个 KV heads 验证跨三个 shard 的 tile。
+# 仅测 CP2 时，使用节点 'tests/my_qwen3_moe/test_cp_tile.py::test_tile_ulysses[2]'。
 PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp_tile.py
 ```
 

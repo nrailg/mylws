@@ -1,5 +1,5 @@
 # pyright: reportInvalidTypeForm=false
-"""CP2 的单 kernel Ulysses forward，在 CTA 内等待 CE，按 token owner 写回输出。"""
+"""多卡 CP 的单 kernel Ulysses forward，在 CTA 内等待 CE，按 token owner 写回输出。"""
 
 import math
 
@@ -30,14 +30,15 @@ def make_ulysses_kernel(
     kv_heads: int,
     head_dim: int,
     rank: int,
+    world: int,
     groups: int,
     window_size: int | None,
     *,
     single_sequence: bool,
 ):
     """编译 BF16 packed causal GQA。每个 ready slot 对应 peer 的一组 Q/K/V heads。"""
-    assert rank in (0, 1) and tokens > 0 and tokens % 2 == 0
-    assert groups > 0 and kv_heads > 0 and kv_heads % (2 * groups) == 0
+    assert world > 1 and 0 <= rank < world and tokens > 0 and tokens % world == 0
+    assert groups > 0 and kv_heads > 0 and kv_heads % (world * groups) == 0
     assert q_heads > 0 and q_heads % kv_heads == 0 and head_dim == 128
     assert window_size is None or window_size > 0
 
@@ -50,9 +51,9 @@ def make_ulysses_kernel(
     scaling = 1.0 / math.sqrt(head_dim)
 
     N = T.dynamic('N', torch.int32)
-    L, S, D = tokens, tokens // 2, head_dim
-    HQ, HK = q_heads // 2, kv_heads // 2
-    RANK, GROUPS, HEADS = rank, groups, q_heads
+    L, S, D = tokens, tokens // world, head_dim
+    HQ, HK = q_heads // world, kv_heads // world
+    RANK, WORLD, GROUPS, HEADS = rank, world, groups, q_heads
     HC = HQ // GROUPS
     CHECK_V_TAIL = not single_sequence or L % BLOCK_K != 0
 
@@ -63,10 +64,9 @@ def make_ulysses_kernel(
         v: T.Tensor((L, HK, D), dtype),
         cu_seqlens: T.Tensor((N,), torch.int32),
         max_seqlen: T.int32,
-        ready: T.Tensor((GROUPS,), torch.int32),
+        flags: T.Tensor((WORLD, 1 + 2 * GROUPS), torch.int32),
         epoch: T.int32,
-        local_out: T.Tensor((S, HEADS, D), dtype),
-        peer_out: T.Tensor((S, HEADS, D), dtype),
+        out_ptrs: T.Tensor((WORLD,), torch.int64),
     ):
         # 同组的相邻 CTA 共用 KV，先计算较长的 causal prefix。
         with T.Kernel(
@@ -105,11 +105,20 @@ def make_ulysses_kernel(
                 loop_range = k_loop_end - k_loop_start
 
                 # 即使越界行会被 mask，物理 tile 仍可能跨 rank。必须在 TMA 前等待。
-                needs_peer = begin + q_end > S if RANK == 0 else begin + k_loop_start * BLOCK_K < S
-                if needs_peer:
-                    T.evaluate(
-                        T.call_extern('void', 'wait_for_kv', T.address_of(ready[group]), epoch)
-                    )
+                for peer in T.unroll(WORLD):
+                    if peer != RANK:
+                        if (
+                            begin + k_loop_start * BLOCK_K < (peer + 1) * S
+                            and begin + q_end > peer * S
+                        ):
+                            T.evaluate(
+                                T.call_extern(
+                                    'void',
+                                    'wait_for_kv',
+                                    T.address_of(flags[peer, 1 + group]),
+                                    epoch,
+                                )
+                            )
                 T.copy(q[begin + q_beg : begin + q_end, h_i, :], q_sh)
 
                 # 先算对角 tile，避免 SWA 左端 tile 中部分行全部被 mask。
@@ -189,16 +198,15 @@ def make_ulysses_kernel(
                 for i, j in T.Parallel(BLOCK_Q, D):
                     acc_o_frag[i, j] = acc_o_frag[i, j] / se_frag[i]
 
-                # 同一 tile 可能跨过 shard 边界，按 token owner 分行写回。
-                for i, j in T.Parallel(BLOCK_Q, D):
-                    if begin + q_beg + i < end:
-                        if (begin + q_beg + i) // S == RANK:
-                            local_out[begin + q_beg + i - RANK * S, RANK * HQ + h_i, j] = (
-                                acc_o_frag[i, j]
-                            )
-                        else:
-                            peer_out[begin + q_beg + i - (1 - RANK) * S, RANK * HQ + h_i, j] = (
-                                acc_o_frag[i, j]
-                            )
+                # 一个 Q tile 可以跨多个 shard，只写入各 owner 对应的有效行。
+                for owner in T.serial(
+                    (begin + q_beg) // S, T.ceildiv(T.min(begin + q_end, end), S)
+                ):
+                    out = T.make_tensor_from_addr(out_ptrs[owner], (S, HEADS, D), dtype)
+                    for i, j in T.Parallel(BLOCK_Q, D):
+                        if begin + q_beg + i < end and (begin + q_beg + i) // S == owner:
+                            out[begin + q_beg + i - owner * S, RANK * HQ + h_i, j] = acc_o_frag[
+                                i, j
+                            ]
 
     return attention

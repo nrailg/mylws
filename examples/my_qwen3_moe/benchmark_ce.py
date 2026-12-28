@@ -1,4 +1,4 @@
-"""在同一 CP2 group 内比较 NCCL、CE 多 stream 和 TileLang 单 kernel 的 attention。"""
+"""在同一 CP group 内比较 NCCL、CE 多 stream 和 TileLang 单 kernel 的 attention。"""
 
 import argparse
 import os
@@ -60,7 +60,7 @@ def measure(cases: dict[str, Step], iters: int, tokens: int) -> None:
             )
 
 
-def timeline(name: str, run: Step, directory: Path) -> None:
+def timeline(name: str, run: Step, directory: Path, groups: int) -> None:
     """单独记录 CUDA timeline，求同卡上 peer copy 与 attention 的交集。"""
     rank = dist.get_rank()
     directory.mkdir(parents=True, exist_ok=True)
@@ -85,7 +85,8 @@ def timeline(name: str, run: Step, directory: Path) -> None:
             attention.append(interval)
     assert attention and (name == 'nccl' or peer), f'Check profiler labels for {name}'
     if name in ('tl', 'tl_wait'):
-        assert len(attention) == TRACE_ITERS and len(peer) == 6 * TRACE_ITERS
+        copies = 3 * groups * (dist.get_world_size() - 1)
+        assert len(attention) == TRACE_ITERS and len(peer) == copies * TRACE_ITERS
     common = active_us(peer) + active_us(attention) - active_us(peer + attention)
     print(
         f'{name} rank={rank} P2P={len(peer) / TRACE_ITERS:g} copies '
@@ -99,22 +100,25 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
     """在同一组输入上分别对照完整 pack，再测各路径。"""
     group = dist.group.WORLD
     rank = dist.get_rank()
-    assert group.size() == 2
+    world = group.size()
+    assert world > 1 and 4 % world == 0, 'CP size must divide 4 KV heads'
+    group_counts = range(1, 4 // world + 1)
     tokens = sum(args.seq_lengths)
-    assert tokens % 2 == 0
+    assert tokens % world == 0
+    local_tokens = tokens // world
     cu = torch.tensor([0, *accumulate(args.seq_lengths)], dtype=torch.int32, device='cuda')
     longest = max(args.seq_lengths)
     window = (-1, -1) if args.window_size is None else (args.window_size - 1, 0)
     if rank == 0:
         print(
-            f'CP2 pack={args.seq_lengths} window={window} BF16 32Q/4KV D=128 iters={args.iters} fwd_bwd={args.backward}'
+            f'CP{world} pack={args.seq_lengths} window={window} BF16 32Q/4KV D=128 iters={args.iters} fwd_bwd={args.backward}'
         )
     generator = torch.Generator(device='cuda').manual_seed(42)
     full = [
         torch.randn(tokens, h, 128, dtype=torch.bfloat16, device='cuda', generator=generator)
         for h in (32, 4, 4)
     ]
-    shard = slice(rank * (tokens // 2), (rank + 1) * (tokens // 2))
+    shard = slice(rank * local_tokens, (rank + 1) * local_tokens)
     q, k, v = (x[shard].detach().requires_grad_(args.backward) for x in full)
 
     def attend(q, k, v):
@@ -145,8 +149,10 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
 
         state = IpcA2AMultiState()
         state.init(group)
-        cases['sg1'] = lambda: state.pipelined_attention(q, k, v, attend, groups=1)
-        cases['sg2'] = lambda: state.pipelined_attention(q, k, v, attend, groups=2)
+        for groups in group_counts:
+            cases[f'sg{groups}'] = partial(
+                state.pipelined_attention, q, k, v, attend, groups=groups
+            )
     else:
         from my_qwen3_moe.ce_exchange import CEExchange
         from my_qwen3_moe.cp_ceo import attn_cp_ceo_ulysses
@@ -154,11 +160,11 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
         # ce1 用一个 head group，测量单组 CE 的表现。
         # ce2_wait 等全部输入传输完成，再依次执行两个 head group 的 attention。
         # ce2 中每个 head group 的输入就绪后，即可在各自的 CUDA stream 上执行 attention。
-        for groups in (1, 2):
+        for groups in group_counts:
             exchange = stack.enter_context(
                 CEExchange(
                     group,
-                    local_tokens=tokens // 2,
+                    local_tokens=local_tokens,
                     q_heads=32,
                     kv_heads=4,
                     head_dim=128,
@@ -185,7 +191,7 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
         if args.impl == 'tl':
             from my_qwen3_moe.cp_ceo_tl import attn_cp_ceo_ulysses_tl
 
-            # 复用上面 ce2 的双组 workspace，轮换时沿用同一 epoch 序列。
+            # 复用最大合法组数的 workspace，CP2 用两组，CP4 用一组。
             tl = partial(
                 attn_cp_ceo_ulysses_tl, exchange, q, k, v, cu, longest, window_size=args.window_size
             )
@@ -228,7 +234,7 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
     if args.impl == 'sglang':
         state.check_timeout()
         pool = state.pools[q.dtype]
-        assert len(state.pipe_group_streams) == 2
+        assert len(state.pipe_group_streams) == max(group_counts)
         if rank == 0:
             print(f'IPC pool {pool.nbytes(q.element_size()) / 2**20:.2f} MiB')
         calls, sent = pool.calls, pool.groups_sent
@@ -237,11 +243,12 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
     measure(cases, args.iters, tokens)
     if args.trace_dir:
         for name, run in cases.items():
-            timeline(name, run, args.trace_dir)
+            timeline(name, run, args.trace_dir, max(group_counts))
     if args.impl == 'sglang':
         state.check_timeout()
         runs = WARMUP + 1 + REPEATS * args.iters + (TRACE_ITERS if args.trace_dir else 0)
-        assert pool.calls - calls == 2 * runs and pool.groups_sent - sent == 3 * runs
+        assert pool.calls - calls == len(group_counts) * runs
+        assert pool.groups_sent - sent == sum(group_counts) * runs
         del pool
         torch.cuda.synchronize()
         dist.barrier()

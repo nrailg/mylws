@@ -49,12 +49,13 @@ NCCL 2.29.7、FA2 2.8.3、FA3 3.0.1。以下 8 组均通过各自 backend 的输
 
 在 32768 tokens 下，FA3 的 full causal 和 SWA 512 吞吐分别为 FA2 的 1.59 倍和 1.25 倍。
 在 `1023+3073` 下，FA3 的 GPU 活动时间更短，实际吞吐却低于 FA2。两种口径不能互换。
-本次未测 CP4 或完整训练吞吐。日志位于 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/fa3-c52c29e-20261212-1306/benchmark.log`。
+该组 FA2/FA3 对照仅测 CP2 forward。日志位于 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/fa3-c52c29e-20261212-1306/benchmark.log`。
 
 ## CE 与 head group
 
-[benchmark_ce.py](benchmark_ce.py) 用同一份 BF16 输入对照上面的 NCCL 路径。单机 CP2，
+[benchmark_ce.py](benchmark_ce.py) 用同一份 BF16 输入对照上面的 NCCL 路径。单机 CP2 下，
 每个 rank 在完整 pack 上计算 16Q/2KV。单组只调一次 FA3，双组在两个 stream 上各算 8Q/1KV。
+CP4 下每个 rank 计算 8Q/1KV，SGLang、CE 和 TileLang 都只用一组。
 每轮轮换次序，wall time 口径同上。另测预热后单次调用的 PyTorch 临时显存峰值，常驻 workspace 单列。
 `--trace-dir` 保存单独预排队的 CUDA trace，每卡取 5 次 P2P copy 与 attention kernel 的区间交集均值。
 FA3 的 kernel 数包含 varlen 准备工作。交集不能直接换算成 wall time 的节省量。
@@ -67,7 +68,7 @@ FA3 的 kernel 数包含 varlen 准备工作。交集不能直接换算成 wall 
 ### SGLang 对照
 
 用 [SGLang 5726ab3](https://github.com/sgl-project/sglang/blob/5726ab3906cd8eb4afdf826631aee36f008b99e7/python/sglang/multimodal_gen/runtime/distributed/device_communicators/ipc_a2a_multi.py#L579)
-的 `IpcA2AMultiState.pipelined_attention`，指定 1、2 组，确认实际发送组数。直接调用底层接口，
+的 `IpcA2AMultiState.pipelined_attention`，按 CP size 选择合法的分组数，确认实际发送组数。直接调用底层接口，
 不走上层自动选择或 NCCL fallback。需要这个版本的源码、CUDA JIT 工具链和同机 GPU P2P。
 
 ```bash
@@ -126,7 +127,7 @@ NCCL 对应为 544 和 1031 MiB。计入常驻区后两者的前反向峰值接�
 
 ### CE + TileLang
 
-[tile_ulysses_attention](../../src/my_qwen3_moe/cp_ceo_tl.py) 只测 forward，每轮 20 次。
+[attn_cp_ceo_ulysses_tl](../../src/my_qwen3_moe/cp_ceo_tl.py) 只测 forward，每轮 20 次。
 `tl_wait` 先等待全部输入交换完成，`tl` 在 CTA 中按需等待，二者调用同一个 attention kernel。
 Q/K/V 仍由 CE 搬运，SM 在 epilogue 直接写回 O。
 
@@ -136,20 +137,39 @@ PYTHONPATH=src torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/be
 
 两种调度的输出逐元素相同，与未分片 FA3 按 `rtol=0.02, atol=0.005` 对照通过。
 另测单 token 文档、跨 rank 的 tile、窗口 127 和相邻文档的 V 含 NaN 时的隔离。
-当前 `ce2`、`tl_wait` 和 `tl` 顺序复用同一个双组 `CEExchange`。双卡复测覆盖
+CP2 下 `ce2`、`tl_wait` 和 `tl` 顺序复用同一个双组 `CEExchange`。双卡复测覆盖
 `1023+3073` SWA 512 和 32768 full causal，每次 TileLang forward 均观察到 6 次 P2P copy
 和 1 个 attention kernel。复测日志见 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-refactor-11f9600f/review5.log`。
 
-下表为共享 workspace 重构前的同轮耗时（ms），最后一列按 `tl_wait / tl - 1` 计算。
+CP4 复用 `ce1` 的通信区。每个 rank 向其余三个 peer 各发送 Q/K/V，合计 9 次 P2P copy。
+CTA 根据物理 tile 的读区间等待相交的 peer，按全局 token 下标将输出写到对应 rank。
 
-| Pack | Attention | NCCL | ce1 | ce2 | tl_wait | tl | CTA 按需等待 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1023+3073 | Full | 1.092 | 0.485 | 0.686 | 0.527 | 0.494 | +6.8% |
-| 1023+3073 | SWA 512 | 1.074 | 0.399 | 0.654 | 0.295 | 0.262 | +12.3% |
-| 32768 | Full | 32.221 | 31.615 | 31.460 | 31.526 | 31.444 | +0.3% |
-| 32768 | SWA 512 | 2.628 | 2.047 | 1.867 | 1.865 | 1.811 | +3.0% |
+```bash
+PYTHONPATH=src torchrun --standalone --nproc-per-node=4 examples/my_qwen3_moe/benchmark_ce.py --impl tl --seq-lengths 1023 3073 --window-size 512 --iters 4 --trace-dir outputs/ce-tl-cp4
+```
 
-32768 SWA 512 每卡每次 6 个 P2P copy 共 80 MiB，另有 64 MiB 的 O 由 SM 直接写给 peer。
-trace 中每次只有一个 attention kernel，仍有本地 copy。kernel 与 CE 的交集约 90–101 μs，
-包含 CTA 轮询。常驻区 288 MiB，临时峰值 128 MiB。
-`tl` 比本轮 `ce2` 吞吐高 3.1%。32768 full causal 两者差距小于 0.1%。
+在 4 张 H20 上，`1023+3073` SWA 512 和 32768 full causal 均通过未分片 FA3 对照，
+每个 rank 的 trace 均记录到 9 次 P2P copy 和 1 个 attention kernel。
+多卡验证日志位于 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-ed468579/`。
+
+同卡数下，普通 Ulysses 使用 NCCL all-to-all + FA3。8 组测试中，`tl` 相比普通 Ulysses 的吞吐均有提升。
+32K SWA 512 下 CP2 提升 53.5%，CP4 提升 20.6%。固定 TileLang kernel 和通信分组，仅将
+`tl_wait` 改为 `tl`，对应提升 3.8% 和 5.0%。Full 32K 下单独 overlap 的收益不足 0.3%。
+
+单机 H20 NV18，PyTorch 2.13.0+cu130、NCCL 2.29.7、FA3 3.0.1、TileLang 0.1.12、cuda-bindings 13.4.4。BF16，32Q/4KV，D=128，4K 为 [1023, 3073]，32K 为单篇 32768。
+
+预热 10 次，轮换各路径顺序，每轮 20 次，取每轮较慢 rank 的平均 wall time，再取 7 轮中位数。全部输出先对照未分片 FA3，tl 与 tl_wait 逐元素相同。吞吐增幅按对照耗时除以 tl 耗时再减一计算。
+
+| CP |输入 | NCCL ms | CE1 ms | CE2 ms | tl_wait ms | tl ms | vs NCCL | vs 最快 CE + FA3 | vs tl_wait | tl 快于 tl_wait 轮数 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 4K Full | 1.0738 | 0.4816 | 0.6538 | 0.5192 | 0.4876 | +120.23% | -1.22% | +6.49% | 7/7 |
+| 2 | 4K SWA512 | 1.0816 | 0.4043 | 0.6661 | 0.2901 | 0.2581 | +319.09% | +56.64% | +12.41% | 7/7 |
+| 2 | 32K Full | 32.2015 | 31.6222 | 31.4540 | 31.4025 | 31.3248 | +2.80% | +0.41% | +0.25% | 7/7 |
+| 2 | 32K SWA512 | 2.6258 | 2.0485 | 1.8658 | 1.7755 | 1.7108 | +53.49% | +9.06% | +3.78% | 7/7 |
+| 4 | 4K Full | 1.1623 | 0.5569 | — | 0.3477 | 0.3212 | +261.87% | +73.36% | +8.24% | 7/7 |
+| 4 | 4K SWA512 | 1.1529 | 0.5559 | — | 0.2883 | 0.2706 | +326.02% | +105.43% | +6.53% | 7/7 |
+| 4 | 32K Full | 16.3775 | 16.1420 | — | 16.0385 | 16.0019 | +2.35% | +0.88% | +0.23% | 7/7 |
+| 4 | 32K SWA512 | 1.5034 | 1.3442 | — | 1.3096 | 1.2467 | +20.59% | +7.82% | +5.04% | 7/7 |
+
+复测时去掉上面命令中的 `--trace-dir`，统一用 `--iters 20`。Full 省略 `--window-size`。
+原始样本见 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-ed468579/multiperf.log`。
