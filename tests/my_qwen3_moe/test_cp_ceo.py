@@ -9,7 +9,7 @@ import torch.multiprocessing as mp
 from flash_attn_interface import flash_attn_varlen_func
 
 from my_qwen3_moe.ce_exchange import CEExchange
-from my_qwen3_moe.cp_ceo import ce_ulysses_attention
+from my_qwen3_moe.cp_ceo import attn_cp_ceo_ulysses
 
 
 def _check_groups(rank: int, groups: int, device: torch.device) -> None:
@@ -31,8 +31,8 @@ def _check_groups(rank: int, groups: int, device: torch.device) -> None:
             ]
             local = [t[shard].detach().clone().requires_grad_() for t in full]
             with torch.no_grad():
-                inference = ce_ulysses_attention(exchange, *local, cu, 3073, window_size=window)
-            out = ce_ulysses_attention(
+                inference = attn_cp_ceo_ulysses(exchange, *local, cu, 3073, window_size=window)
+            out = attn_cp_ceo_ulysses(
                 exchange,
                 *local,
                 cu,
@@ -65,8 +65,8 @@ def _check_groups(rank: int, groups: int, device: torch.device) -> None:
         # 串行和重叠调度共用通信区，第二层直接消费第一层的输出。
         _, full, local, _, _ = pending[0]
         q, k, v = full
-        first = ce_ulysses_attention(exchange, *local, cu, 3073, deterministic=True, overlap=False)
-        second = ce_ulysses_attention(exchange, first, *local[1:], cu, 3073, deterministic=True)
+        first = attn_cp_ceo_ulysses(exchange, *local, cu, 3073, deterministic=True, overlap=False)
+        second = attn_cp_ceo_ulysses(exchange, first, *local[1:], cu, 3073, deterministic=True)
         ref_first = flash_attn_varlen_func(
             q, k, v, cu, cu, 3073, 3073, causal=True, deterministic=True
         )

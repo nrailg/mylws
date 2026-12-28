@@ -15,7 +15,7 @@ def _get_node_ip() -> str:
 
 @ray.remote(num_gpus=1)
 class _InfoActor:
-    """发现每个 placement group bundle 所在的节点 IP 和 GPU ID。"""
+    """Identify the node IP and GPU ID for each placement group bundle."""
 
     def get_ip_and_gpu_id(self) -> tuple[str, int]:
         return ray.util.get_node_ip_address(), int(ray.get_gpu_ids()[0])
@@ -34,7 +34,7 @@ def _bundle_sort_key(bundle_info: tuple[int, str, int]) -> tuple[list[int], int]
 
 
 def get_bundle_node_ip(pg: PlacementGroup, bundle_index: int) -> str:
-    """查询指定 placement group bundle 所在节点的 IP。"""
+    """Return the IP address of the node hosting the specified placement group bundle."""
     return ray.get(
         _get_node_ip.options(
             scheduling_strategy=PlacementGroupSchedulingStrategy(
@@ -46,7 +46,7 @@ def get_bundle_node_ip(pg: PlacementGroup, bundle_index: int) -> str:
 
 
 def create_placement_group(num_gpus: int) -> tuple[PlacementGroup, list[int]]:
-    """申请 Ray placement group，并按 (node_ip, gpu_id) 排序 bundle。"""
+    """Create a Ray placement group and sort its bundles by (node_ip, gpu_id)."""
     bundles = [{'GPU': 1, 'CPU': 1} for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy='PACK')
     ray.get(pg.ready())
@@ -75,7 +75,7 @@ def create_placement_group(num_gpus: int) -> tuple[PlacementGroup, list[int]]:
 
 
 def wait_for_gpus(required_gpus: int, timeout_s: float = 30.0) -> int:
-    """等待 Ray 集群注册到足够的 GPU 数量。"""
+    """Wait for the Ray cluster to register enough GPUs or for the timeout to expire."""
     deadline = time.monotonic() + timeout_s
     total_gpus = int(ray.cluster_resources().get('GPU', 0))
     while total_gpus < required_gpus and time.monotonic() < deadline:

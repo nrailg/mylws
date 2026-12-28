@@ -218,3 +218,13 @@ class CEExchange:
                 self._wait(self.main, p, 1 + self.num_groups + g)
         target = slice(0, 3) if backward else slice(3, 4)
         return tuple(t.clone() for t in self.buffers[self.rank].local[target])
+
+    def finish_direct(self) -> torch.Tensor:
+        """单 kernel 在 epilogue 直接写回全部组，每个 peer 只需一次完成通知。"""
+        slot = 1 + self.num_groups
+        for p in self.peers:
+            self._signal(self.main, p, slot)
+        self.main.wait_stream(self.transfer)
+        for p in self.peers:
+            self._wait(self.main, p, slot)
+        return self.buffers[self.rank].local[3].clone()

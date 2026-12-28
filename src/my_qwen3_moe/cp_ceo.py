@@ -10,7 +10,7 @@ from torch.autograd.function import once_differentiable
 from .ce_exchange import CEExchange, Tensors
 
 
-def ce_ulysses_attention(
+def attn_cp_ceo_ulysses(
     exchange: CEExchange,
     q: torch.Tensor,
     k: torch.Tensor,
