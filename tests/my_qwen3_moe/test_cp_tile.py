@@ -1,8 +1,9 @@
-"""双卡上验证 TileLang 的 CTA 等待和直接写回。"""
+"""多卡上验证 TileLang 的 CTA 等待和直接写回。"""
 
 from itertools import accumulate
 from pathlib import Path
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -14,29 +15,41 @@ from my_qwen3_moe.cp_ceo_tl import attn_cp_ceo_ulysses_tl
 
 
 @torch.no_grad()
-def _worker(rank: int, init_method: str) -> None:
+def _worker(rank: int, world: int, init_method: str) -> None:
     device = torch.device('cuda', rank)
     torch.cuda.set_device(device)
     dist.init_process_group(
-        'nccl', init_method=init_method, rank=rank, world_size=2, device_id=device
+        'nccl', init_method=init_method, rank=rank, world_size=world, device_id=device
     )
     try:
         rng = torch.Generator(device=device).manual_seed(42)
         checks = []
-        with CEExchange(
-            dist.group.WORLD, local_tokens=2048, q_heads=32, kv_heads=4, head_dim=128, num_groups=2
-        ) as exchange:
-            # 包含跨 rank 的 tile、单 token 文档、非对齐的 SWA 和 shard 边界。
-            for lengths, window in [
+        # Qwen3 的 4 个 KV heads 只能分给 CP2 或 CP4。另用 6 个 KV heads
+        # 验证 CP3 的双组路径，每卡 64 行，第二条文档首个 tile 覆盖三个 rank。
+        if world == 3:
+            tokens, q_heads, kv_heads = 192, 48, 6
+            cases = [([1, 191], 127)]
+        else:
+            tokens, q_heads, kv_heads = 4096, 32, 4
+            cases = [
                 ([4096], None),
                 ([1023, 3073], None),
                 ([1023, 3073], 512),
                 ([1, 2047, 1, 2047], 127),
-            ]:
+            ]
+        with CEExchange(
+            dist.group.WORLD,
+            local_tokens=tokens // world,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=128,
+        ) as exchange:
+            assert exchange.num_groups == kv_heads // world
+            for lengths, window in cases:
                 cu = torch.tensor([0, *accumulate(lengths)], device=device, dtype=torch.int32)
                 full = [
-                    torch.randn(4096, h, 128, dtype=torch.bfloat16, device=device, generator=rng)
-                    for h in (32, 4, 4)
+                    torch.randn(tokens, h, 128, dtype=torch.bfloat16, device=device, generator=rng)
+                    for h in (q_heads, kv_heads, kv_heads)
                 ]
                 ref = flash_attn_varlen_func(
                     *full,
@@ -47,7 +60,7 @@ def _worker(rank: int, init_method: str) -> None:
                     causal=True,
                     window_size=(-1, -1) if window is None else (window - 1, 0),
                 )
-                inputs = [x.chunk(2)[rank] for x in full]
+                inputs = [x.chunk(world)[rank] for x in full]
                 # 连续提交不同输入，防止旧的 flag 或 O 恰好掩盖一次漏写。
                 first = attn_cp_ceo_ulysses_tl(
                     exchange, *inputs, cu, max(lengths), window_size=window
@@ -68,7 +81,7 @@ def _worker(rank: int, init_method: str) -> None:
                     exchange, *inputs, cu, max(lengths), window_size=window
                 )
                 checks.append(
-                    (lengths, window, first, result, serial, poisoned, fa3, ref.chunk(2)[rank])
+                    (lengths, window, first, result, serial, poisoned, fa3, ref.chunk(world)[rank])
                 )
 
         # 所有通信均完成后再断言，避免另一侧继续等待已经失败的 rank。
@@ -90,7 +103,9 @@ def _worker(rank: int, init_method: str) -> None:
         dist.destroy_process_group()
 
 
-def test_tile_ulysses(tmp_path: Path) -> None:
+@pytest.mark.parametrize('world', [2, 3, 4])
+def test_tile_ulysses(tmp_path: Path, world: int) -> None:
     """对照 FA3 和同一 TileLang kernel 的串行路径，检查完整 pack 和 SWA。"""
-    assert torch.cuda.device_count() >= 2
-    mp.spawn(_worker, args=((tmp_path / 'init').as_uri(),), nprocs=2)
+    assert torch.cuda.device_count() >= world
+    init_method = (tmp_path / 'init').as_uri()
+    mp.spawn(_worker, args=(world, init_method), nprocs=world)
