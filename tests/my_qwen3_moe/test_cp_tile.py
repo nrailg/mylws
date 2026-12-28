@@ -25,10 +25,10 @@ def _worker(rank: int, world: int, init_method: str) -> None:
         rng = torch.Generator(device=device).manual_seed(42)
         checks = []
         # Qwen3 的 4 个 KV heads 只能分给 CP2 或 CP4。另用 6 个 KV heads
-        # 验证 CP3 的双组路径，每卡 64 行，第二条文档首个 tile 覆盖三个 rank。
+        # 验证 CP3 的双组路径，每卡 32 行，第二条文档首个 tile 覆盖三个 rank。
         if world == 3:
-            tokens, q_heads, kv_heads = 192, 48, 6
-            cases = [([1, 191], 127)]
+            tokens, q_heads, kv_heads = 96, 48, 6
+            cases = [([1, 95], 127)]
         else:
             tokens, q_heads, kv_heads = 4096, 32, 4
             cases = [
@@ -51,6 +51,10 @@ def _worker(rank: int, world: int, init_method: str) -> None:
                     torch.randn(tokens, h, 128, dtype=torch.bfloat16, device=device, generator=rng)
                     for h in (q_heads, kv_heads, kv_heads)
                 ]
+                if window == 512:
+                    # SWA 左端 tile 对部分行完全不可见，后续有效 logits 仍应正常归一化。
+                    full[0][:, 0].fill_(4)
+                    full[1][:, 0].fill_(-4)
                 ref = flash_attn_varlen_func(
                     *full,
                     cu,
@@ -74,8 +78,9 @@ def _worker(rank: int, world: int, init_method: str) -> None:
                 serial = attn_cp_ceo_ulysses_tl(
                     exchange, *inputs, cu, max(lengths), window_size=window, overlap=False
                 )
-                # 第一条序列的尾块可能读到下一条序列的 V。仅把 P mask 成零挡不住 NaN。
+                # 第一条序列的尾块可能读到下一条序列的 K/V。仅把 P mask 成零挡不住 NaN。
                 if rank == 0 and len(lengths) > 1:
+                    inputs[1][lengths[0]] = torch.nan
                     inputs[2][lengths[0]] = torch.nan
                 poisoned = attn_cp_ceo_ulysses_tl(
                     exchange, *inputs, cu, max(lengths), window_size=window

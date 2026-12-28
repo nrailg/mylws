@@ -1,7 +1,4 @@
 # pyright: reportInvalidTypeForm=false
-"""多卡 CP 的单 kernel Ulysses forward，在 CTA 内等待 CE，按 token owner 写回输出。"""
-
-import math
 
 import tilelang as tl
 import tilelang.language as T
@@ -25,53 +22,47 @@ __device__ __forceinline__ void wait_for_kv(const int* ready, int epoch) {
     },
 )
 def make_ulysses_kernel(
-    tokens: int,
-    q_heads: int,
-    kv_heads: int,
-    head_dim: int,
-    rank: int,
-    world: int,
-    groups: int,
-    window_size: int | None,
-    *,
-    single_sequence: bool,
+    RANK,
+    WORLD,
+    GROUPS,
+    S,
+    HQ,
+    HK,
+    D,
+    scaling=1.0,
+    window_size=None,
+    dtype=torch.bfloat16,
+    acc_dtype=torch.float32,
+    threads=128,
+    num_stages=3,
+    BLOCK_Q=64,
+    BLOCK_K=64,
 ):
-    """编译 BF16 packed causal GQA。每个 ready slot 对应 peer 的一组 Q/K/V heads。"""
-    assert world > 1 and 0 <= rank < world and tokens > 0 and tokens % world == 0
-    assert groups > 0 and kv_heads > 0 and kv_heads % (world * groups) == 0
-    assert q_heads > 0 and q_heads % kv_heads == 0 and head_dim == 128
-    assert window_size is None or window_size > 0
-
-    dtype = torch.bfloat16
-    acc_dtype = torch.float32
-    threads = 256
-    num_stages = 2
-    BLOCK_Q = 128
-    BLOCK_K = 128
-    scaling = 1.0 / math.sqrt(head_dim)
-
-    N = T.dynamic('N', torch.int32)
-    L, S, D = tokens, tokens // world, head_dim
-    HQ, HK = q_heads // world, kv_heads // world
-    RANK, WORLD, GROUPS, HEADS = rank, world, groups, q_heads
-    HC = HQ // GROUPS
-    CHECK_V_TAIL = not single_sequence or L % BLOCK_K != 0
+    assert D == tl.math.next_power_of_2(D)
+    assert BLOCK_Q == BLOCK_K  # Q tile 的末端同时覆盖物理 KV 读区间。
+    is_causal = True
+    groups = HQ // HK
+    B = T.dynamic('B', torch.int32)
+    LQ = T.dynamic('LQ', torch.int32)
+    LK = T.dynamic('LK', torch.int32)
 
     @T.prim_func
     def attention(
-        q: T.Tensor((L, HQ, D), dtype),
-        k: T.Tensor((L, HK, D), dtype),
-        v: T.Tensor((L, HK, D), dtype),
-        cu_seqlens: T.Tensor((N,), torch.int32),
+        q: T.Tensor((LQ, HQ, D), dtype),
+        k: T.Tensor((LK, HK, D), dtype),
+        v: T.Tensor((LK, HK, D), dtype),
+        cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
+        cu_seqlens_k: T.Tensor((B + 1,), torch.int32),
         max_seqlen: T.int32,
         flags: T.Tensor((WORLD, 1 + 2 * GROUPS), torch.int32),
         epoch: T.int32,
         out_ptrs: T.Tensor((WORLD,), torch.int64),
     ):
-        # 同组的相邻 CTA 共用 KV，先计算较长的 causal prefix。
-        with T.Kernel(
-            T.ceildiv(max_seqlen, BLOCK_Q) * HC, N - 1, GROUPS, threads=threads, prelude=_WAIT
-        ) as (bx, b_i, group):
+        with T.Kernel(B, HQ, T.ceildiv(max_seqlen, BLOCK_Q), threads=threads, prelude=_WAIT) as (
+            b_i,
+            h_i,
+            q_idx,
+        ):
             q_sh = T.alloc_shared((BLOCK_Q, D), dtype)
             k_sh = T.alloc_shared((BLOCK_K, D), dtype)
             v_sh = T.alloc_shared((BLOCK_K, D), dtype)
@@ -89,124 +80,140 @@ def make_ulysses_kernel(
             T.fill(se_frag, 0)
             T.fill(acc_o_frag, 0)
 
-            h_i = group * HC + bx % HC
-            kv_h_i = h_i // (HQ // HK)
-            q_idx = T.ceildiv(max_seqlen, BLOCK_Q) - 1 - bx // HC
-            begin = cu_seqlens[b_i]
-            end = cu_seqlens[b_i + 1]
+            kv_h_i = h_i // groups
+
             q_beg = q_idx * BLOCK_Q
-            q_end = q_beg + BLOCK_Q
-            if begin + q_beg < end:
+            q_beg_abs = cu_seqlens_q[b_i] + q_idx * BLOCK_Q
+            q_end_abs = q_beg_abs + BLOCK_Q
+
+            lq = cu_seqlens_q[b_i + 1] - cu_seqlens_q[b_i]
+            lk = cu_seqlens_k[b_i + 1] - cu_seqlens_k[b_i]
+            q_offset = lk - lq
+
+            if is_causal:
                 if window_size is not None:
-                    k_loop_start = T.max(0, (q_beg - window_size + 1) // BLOCK_K)
+                    k_loop_start = T.max(0, (q_offset + q_beg - window_size + 1) // BLOCK_K)
                 else:
                     k_loop_start = 0
-                k_loop_end = T.ceildiv(q_end, BLOCK_K)
-                loop_range = k_loop_end - k_loop_start
+                k_loop_end = T.min(
+                    T.ceildiv(q_offset + q_beg + BLOCK_Q, BLOCK_K),
+                    T.ceildiv(lk, BLOCK_K),
+                )
+            else:
+                k_loop_start = 0
+                k_loop_end = T.ceildiv(lk, BLOCK_K)
+            loop_range = T.max(0, k_loop_end - k_loop_start)
 
-                # 即使越界行会被 mask，物理 tile 仍可能跨 rank。必须在 TMA 前等待。
-                for peer in T.unroll(WORLD):
-                    if peer != RANK:
-                        if (
-                            begin + k_loop_start * BLOCK_K < (peer + 1) * S
-                            and begin + q_end > peer * S
-                        ):
-                            T.evaluate(
-                                T.call_extern(
-                                    'void',
-                                    'wait_for_kv',
-                                    T.address_of(flags[peer, 1 + group]),
-                                    epoch,
-                                )
+            # Self-attention 的 Q 和 KV 共用文档边界。等待物理 tile 覆盖的 peer，包括尾块。
+            group = h_i // (HQ // GROUPS)
+            read_begin = cu_seqlens_k[b_i] + k_loop_start * BLOCK_K
+            for peer in T.unroll(WORLD):
+                if peer != RANK:
+                    if read_begin < (peer + 1) * S and q_end_abs > peer * S:
+                        T.evaluate(
+                            T.call_extern(
+                                'void',
+                                'wait_for_kv',
+                                T.address_of(flags[peer, 1 + group]),
+                                epoch,
                             )
-                T.copy(q[begin + q_beg : begin + q_end, h_i, :], q_sh)
+                        )
+            T.copy(q[q_beg_abs:q_end_abs, h_i, :], q_sh)
 
-                # 先算对角 tile，避免 SWA 左端 tile 中部分行全部被 mask。
-                for k_local in T.Pipelined(loop_range, num_stages=num_stages):
-                    k_actual = k_loop_end - 1 - k_local
-                    k_beg = k_actual * BLOCK_K
-                    k_end = k_beg + BLOCK_K
-                    T.copy(k[begin + k_beg : begin + k_end, kv_h_i, :], k_sh)
+            for k_local in T.Pipelined(loop_range, num_stages=num_stages):
+                k_actual = k_local + k_loop_start
+                k_beg = k_actual * BLOCK_K
+                k_beg_abs = cu_seqlens_k[b_i] + k_beg
+                k_end_abs = k_beg_abs + BLOCK_K
+                T.copy(k[k_beg_abs:k_end_abs, kv_h_i, :], k_sh)
 
-                    # 在 QK 之后 mask，避免下一条文档的 K 中的 NaN 传入 softmax。
-                    T.gemm(
-                        q_sh,
-                        k_sh,
-                        acc_s_frag,
-                        transpose_B=True,
-                        clear_accum=True,
-                        policy=T.GemmWarpPolicy.FullRow,
-                    )
+                # 尾块可能读到下一篇文档，mask 无法隔离 NaN。
+                if k_beg + BLOCK_K > lk:
+                    for i, j in T.Parallel(BLOCK_K, D):
+                        k_sh[i, j] = T.if_then_else(k_beg + i < lk, k_sh[i, j], 0)
+
+                # mask
+                if is_causal:
                     if window_size is not None:
-                        if k_end > q_beg or k_beg < q_end - window_size:
-                            for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
-                                acc_s_frag[i, j] = T.if_then_else(
-                                    (q_beg + i >= k_beg + j)
-                                    and (k_beg + j >= q_beg + i - window_size + 1),
-                                    acc_s_frag[i, j],
-                                    -T.infinity(acc_s_frag.dtype),
-                                )
-                    elif k_end > q_beg:
                         for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
                             acc_s_frag[i, j] = T.if_then_else(
-                                q_beg + i >= k_beg + j,
-                                acc_s_frag[i, j],
+                                (k_beg + j < lk)
+                                and (q_beg + i < lq)
+                                and (q_beg + i + q_offset >= k_beg + j)
+                                and (k_beg + j >= q_beg + i + q_offset - window_size + 1),
+                                0.0,
                                 -T.infinity(acc_s_frag.dtype),
                             )
-
-                    # scaling
+                    else:
+                        for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
+                            acc_s_frag[i, j] = T.if_then_else(
+                                (k_beg + j < lk)
+                                and (q_beg + i < lq)
+                                and (q_beg + i + q_offset >= k_beg + j),
+                                0.0,
+                                -T.infinity(acc_s_frag.dtype),
+                            )
+                else:
                     for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
-                        acc_s_frag[i, j] = acc_s_frag[i, j] * scaling
-
-                    # fix m
-                    T.copy(m_frag, m_prev_frag)
-                    T.reduce_max(acc_s_frag, m_frag, dim=1, clear=True)
-                    for i in T.Parallel(BLOCK_Q):
-                        m_frag[i] = T.max(m_frag[i], m_prev_frag[i])
-                    for i in T.Parallel(BLOCK_Q):
-                        m_frag[i] = T.if_then_else(
-                            m_frag[i] == -T.infinity(acc_dtype),
-                            0,
-                            m_frag[i],
+                        acc_s_frag[i, j] = T.if_then_else(
+                            (k_beg + j < lk) and (q_beg + i < lq),
+                            0.0,
+                            -T.infinity(acc_s_frag.dtype),
                         )
 
-                    # alpha
-                    for i in T.Parallel(BLOCK_Q):
-                        alpha_frag[i] = T.exp(m_prev_frag[i] - m_frag[i])
+                # s = qk^T
+                T.gemm(q_sh, k_sh, acc_s_frag, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                T.copy(v[k_beg_abs:k_end_abs, kv_h_i, :], v_sh)
 
-                    # exp(s)
-                    for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
-                        acc_s_frag[i, j] = T.exp(acc_s_frag[i, j] - m_frag[i])
-                    T.copy(acc_s_frag, acc_s_cast_frag)
+                if k_beg + BLOCK_K > lk:
+                    for i, j in T.Parallel(BLOCK_K, D):
+                        v_sh[i, j] = T.if_then_else(k_beg + i < lk, v_sh[i, j], 0)
 
-                    # l(SE) and fix l
-                    T.reduce_sum(acc_s_frag, tmp_sum_frag, dim=1, clear=True)
-                    for i in T.Parallel(BLOCK_Q):
-                        se_frag[i] = se_frag[i] * alpha_frag[i] + tmp_sum_frag[i]
+                # scaling
+                for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
+                    acc_s_frag[i, j] = acc_s_frag[i, j] * scaling
 
-                    # a = pv
-                    for i, j in T.Parallel(BLOCK_Q, D):
-                        acc_o_frag[i, j] = alpha_frag[i] * acc_o_frag[i, j]
-                    T.copy(v[begin + k_beg : begin + k_end, kv_h_i, :], v_sh)
-                    # 显式读写依赖保证先完成 V 的 TMA load，避免跨文档的 0 * NaN。
-                    if CHECK_V_TAIL and begin + k_end > end:
-                        for i, j in T.Parallel(BLOCK_K, D):
-                            v_sh[i, j] = T.if_then_else(begin + k_beg + i < end, v_sh[i, j], 0)
-                    T.gemm(acc_s_cast_frag, v_sh, acc_o_frag, policy=T.GemmWarpPolicy.FullRow)
+                # fix m
+                T.copy(m_frag, m_prev_frag)
+                T.reduce_max(acc_s_frag, m_frag, dim=1, clear=True)
+                for i in T.Parallel(BLOCK_Q):
+                    m_frag[i] = T.max(m_frag[i], m_prev_frag[i])
+                for i in T.Parallel(BLOCK_Q):
+                    m_frag[i] = T.if_then_else(
+                        m_frag[i] == -T.infinity(acc_dtype),
+                        -3.4e38,  # SWA 首块全被 mask 时，不能用 0 压低后续负 logits。
+                        m_frag[i],
+                    )
 
-                # o = a / l
+                # alpha
+                for i in T.Parallel(BLOCK_Q):
+                    alpha_frag[i] = T.exp(m_prev_frag[i] - m_frag[i])
+
+                # exp(s)
+                for i, j in T.Parallel(BLOCK_Q, BLOCK_K):
+                    acc_s_frag[i, j] = T.exp(acc_s_frag[i, j] - m_frag[i])
+                T.copy(acc_s_frag, acc_s_cast_frag)
+
+                # l(SE) and fix l
+                T.reduce_sum(acc_s_frag, tmp_sum_frag, dim=1, clear=True)
+                for i in T.Parallel(BLOCK_Q):
+                    se_frag[i] = se_frag[i] * alpha_frag[i] + tmp_sum_frag[i]
+
+                # a = pv
                 for i, j in T.Parallel(BLOCK_Q, D):
-                    acc_o_frag[i, j] = acc_o_frag[i, j] / se_frag[i]
+                    acc_o_frag[i, j] = alpha_frag[i] * acc_o_frag[i, j]
+                T.gemm(acc_s_cast_frag, v_sh, acc_o_frag, policy=T.GemmWarpPolicy.FullRow)
 
-                # 一个 Q tile 可以跨多个 shard，只写入各 owner 对应的有效行。
-                for owner in T.serial(
-                    (begin + q_beg) // S, T.ceildiv(T.min(begin + q_end, end), S)
-                ):
-                    out = T.make_tensor_from_addr(out_ptrs[owner], (S, HEADS, D), dtype)
-                    for i, j in T.Parallel(BLOCK_Q, D):
-                        if begin + q_beg + i < end and (begin + q_beg + i) // S == owner:
-                            out[begin + q_beg + i - owner * S, RANK * HQ + h_i, j] = acc_o_frag[
-                                i, j
-                            ]
+            # o = a / l
+            for i, j in T.Parallel(BLOCK_Q, D):
+                acc_o_frag[i, j] = acc_o_frag[i, j] / se_frag[i]
+
+            # 一个 Q tile 可能跨多个 owner，直接写各 rank 的局部行。
+            end = T.min(q_end_abs, cu_seqlens_q[b_i + 1])
+            for owner in T.serial(q_beg_abs // S, T.ceildiv(end, S)):
+                o = T.make_tensor_from_addr(out_ptrs[owner], (S, WORLD * HQ, D), dtype)
+                for i, j in T.Parallel(BLOCK_Q, D):
+                    if q_beg + i < lq and (q_beg_abs + i) // S == owner:
+                        o[q_beg_abs + i - owner * S, RANK * HQ + h_i, j] = acc_o_frag[i, j]
 
     return attention

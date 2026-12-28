@@ -152,7 +152,7 @@ PYTHONPATH=src torchrun --standalone --nproc-per-node=4 examples/my_qwen3_moe/be
 每个 rank 的 trace 均记录到 9 次 P2P copy 和 1 个 attention kernel。
 多卡验证日志位于 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-ed468579/`。
 
-同卡数下，普通 Ulysses 使用 NCCL all-to-all + FA3。8 组测试中，`tl` 相比普通 Ulysses 的吞吐均有提升。
+以下为优化版 `589a805` 的历史数据。普通 Ulysses 使用 NCCL all-to-all + FA3。8 组测试中，`tl` 相比普通 Ulysses 的吞吐均有提升。
 32K SWA 512 下 CP2 提升 53.5%，CP4 提升 20.6%。固定 TileLang kernel 和通信分组，仅将
 `tl_wait` 改为 `tl`，对应提升 3.8% 和 5.0%。Full 32K 下单独 overlap 的收益不足 0.3%。
 
@@ -173,3 +173,48 @@ PYTHONPATH=src torchrun --standalone --nproc-per-node=4 examples/my_qwen3_moe/be
 
 复测时去掉上面命令中的 `--trace-dir`，统一用 `--iters 20`。Full 省略 `--window-size`。
 原始样本见 `$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-ed468579/multiperf.log`。
+
+#### 最小改动版
+
+从 `myfa_varlen_sw_sinks_fwd` 复用 CTA 布局、正序 KV 遍历和 D128 的 64×64 tile、128 threads、3 stages。
+CTA 等待 peer 的输入信号，直接写回 O。为兼容现有 packed 测试，保留非对齐窗口和 K/V 尾块隔离，
+并处理 SWA 首块整行不可见时后续 logits 极低的情况。CP2、CP3、CP4 均通过 `test_cp_tile.py`。
+
+在 H20 上，相比 NCCL + TileLang，最小版在 4K 的四组测试中均有加速。
+32K SWA512 下，CP2 和 CP4 的吞吐分别提高 25.5% 和 27.3%，32K Full 则分别下降 2.5% 和 2.3%。
+相比优化版 `589a805`，最小版在这八组测试中的吞吐下降 12.0%～45.6%。
+
+单层 BF16 forward 使用 32 个 Q heads、4 个 KV heads、head_dim 128。每种 CP 在同一进程组复用输入与 CE workspace，先对照未分片 FA3，
+再按上面的 10 次预热、7 轮 × 20 次计时。下表为 ms，后三列为最小版 overlap 相对各对照的吞吐变化。
+4K 为 1023+3073，32K 为 32768。
+普通 Ulysses 用 NCCL all-to-all 和原版 `myfa_varlen_sw_sinks_forward`，关闭 sinks，仍输出 LSE。
+最小版和优化版都直接写回 O，不输出 LSE。仅最后一列固定计算 kernel，比对输入通信是否重叠。
+`--impl tl` 只计时 `nccl_tl`、`tl_wait` 和 `tl`，FA3 用于正确性校验。原版 SWA 的窗口
+须能被 `min(64, window_size)` 整除，127 窗口仅在 CE 单测中覆盖。
+
+| CP | 输入 | NCCL + TileLang | 589a805 | 最小版等待全部输入 | 最小版 overlap | 相比 589a805 | 相比 NCCL + TileLang | 单独 overlap |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 4K SWA512 | 1.3456 | 0.2597 | 0.4572 | 0.4421 | -41.3% | +204.3% | +3.4% |
+| 2 | 4K Full | 1.3314 | 0.4910 | 0.8261 | 0.8121 | -39.5% | +63.9% | +1.7% |
+| 2 | 32K SWA512 | 3.9891 | 1.7278 | 3.2196 | 3.1778 | -45.6% | +25.5% | +1.3% |
+| 2 | 32K Full | 43.7545 | 31.3331 | 44.8938 | 44.8583 | -30.2% | -2.5% | +0.1% |
+| 4 | 4K SWA512 | 1.3855 | 0.2602 | 0.3144 | 0.2959 | -12.0% | +368.2% | +6.3% |
+| 4 | 4K Full | 1.3809 | 0.3242 | 0.5136 | 0.5003 | -35.2% | +176.0% | +2.7% |
+| 4 | 32K SWA512 | 2.2275 | 1.2434 | 1.8772 | 1.7501 | -28.9% | +27.3% | +7.3% |
+| 4 | 32K Full | 22.3395 | 15.9767 | 23.0024 | 22.8628 | -30.1% | -2.3% | +0.6% |
+
+另一次对照仅将最小版的配置调回 128×128 tile、256 threads、2 stages。以下各列耗时来自同一轮，单位为 ms。
+
+| CP | 输入 | 589a805 | 最小版 | 仅调配置 | 调配置后相比 589a805 的吞吐变化 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2 | 4K SWA512 | 0.2626 | 0.4416 | 0.3779 | -30.5% |
+| 2 | 4K Full | 0.4922 | 0.8113 | 0.7911 | -37.8% |
+| 2 | 32K SWA512 | 1.7214 | 3.1801 | 2.5979 | -33.7% |
+| 2 | 32K Full | 31.3230 | 44.8889 | 40.2612 | -22.2% |
+| 4 | 4K SWA512 | 0.2618 | 0.2965 | 0.2716 | -3.6% |
+| 4 | 4K Full | 0.3239 | 0.5019 | 0.5103 | -36.5% |
+| 4 | 32K SWA512 | 1.2462 | 1.7482 | 1.4711 | -15.3% |
+| 4 | 32K Full | 15.9747 | 22.9109 | 20.7076 | -22.9% |
+
+复测当前版本用上面的 `benchmark_ce.py --impl tl` 命令。两次同进程对照的日志分别为
+`$MY_DFS/work/mylws/outputs/my_qwen3_moe/ce-ed468579/tcheck.log` 和同目录的 `cfgcheck.log`。
