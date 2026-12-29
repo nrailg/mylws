@@ -106,7 +106,7 @@ PYTHONPATH=src python -m pytest -q tests/my_gemm
 
 ## myfa
 
-从 gcore-dev 的 `gfused/myfa_sw_sinks.py` 和 `gfused/myfa_varlen_sw_sinks.py` 复制的 TileLang Flash Attention，包含 forward、backward、GQA、sliding window 和可选的 attention sinks。kernel 代码保持原样。
+基于 gcore-dev 的 `gfused/myfa_sw_sinks.py` 和 `gfused/myfa_varlen_sw_sinks.py`，支持 forward、backward、GQA、sliding window 和可选的 attention sinks。定长实现保持原样。varlen 实现针对 H20 上的长序列和多序列 pack 做了优化。
 
 依赖 PyTorch、TileLang 和支持 TileLang 的 CUDA GPU。
 
@@ -124,7 +124,7 @@ PYTHONPATH=src python -c 'from myfa import myfa_sw_sinks, myfa_varlen_sw_sinks'
 PYTHONPATH=src python -m pytest -v tests/myfa
 ```
 
-测试对比 PyTorch reference 的 forward 输出和 Q/K/V/sinks 梯度，未迁入原仓库的性能对比。
+测试对比 PyTorch reference 的输出和 Q/K/V/sinks 梯度，BF16 varlen 测试还核对有效 LSE 和 64 行对齐。见 [H20 与 FA3 的吞吐对比](myfa/README.md)和[单卡 benchmark 与离线 autotune](../examples/myfa/README.md)。
 
 ## my_fp8_quant
 
