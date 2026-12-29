@@ -76,33 +76,101 @@ TileLang NN kernel 用 `T.dynamic` 声明 `M`、`N`、`K`，不同形状复用�
 
 ### my_grouped_mm
 
-`my_grouped_mm(mat_a, mat_b, *, offs)` 接受按 expert 排列的输入 `[T, D_i]` 和连续的右操作数 `[E, D_i, D_o]`。对 expert `g` 的 token 行 `s:e`，forward 计算 `mat_a[s:e] @ mat_b[g]`，输出形状为 `[T, D_o]`。输入与输出均为 CUDA BF16，kernel 使用 FP32 累加，支持一阶 autograd。TileLang 用 `T.empty` 分配输出。[PyTorch grouped_mm 接口](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.grouped_mm.html) · [TileLang grouped GEMM 示例](https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py)
+按 `C = A @ B` 记。输入 `A[M, K]` 按 expert 排列，权重 `B[E, K, N]` 连续，输出为 `C[M, N]`。M 是所有 expert 的 token 行数之和，K 和 N 分别是输入和输出宽度。输入与输出均为 CUDA BF16，kernel 使用 FP32 累加，支持一阶 autograd。[PyTorch grouped_mm 接口](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.grouped_mm.html) · [TileLang grouped GEMM 示例](https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py)
 
-`offs` 是同一设备上长度为 `E` 的连续 `int32` tensor，记录每组的累计结束位置。全部输入行都属于某个 expert，要求 `offs[-1] == T`。例如 `[2, 2, 6, 8]` 给 4 个 expert 分别分配 2、0、4、2 行。空组的权重梯度为零。
+`offs` 是同一设备上长度为 E 的连续 `int32` tensor，按非递减顺序记录每组的累计结束位置，最后一项为 M。例如 `[2, 2, 6, 8]` 对应 2、0、4、2 行。对 expert `g` 分到的行 `s:e`，计算如下。
 
-forward 和 `dX` 使用 `64 × 128` 的输出 tile。`grid.x` 对应 N tile，`grid.y` 对应 M tile，相邻 CTA 沿 N 复用同一块输入。`grid.y` 须小于等于 65535。forward 在 GPU 上从 `offs` 算出各 expert 的行数、起点和对齐后的起点，`dX` 复用这些 metadata。kernel 按对齐后的起点找到 M tile 所属的 expert。JIT 按 expert 数和特征宽度编译，token 数在运行时传入。
+| 阶段 | 计算 | kernel |
+| --- | --- | --- |
+| Fwd | `C[s:e] = A[s:e] @ B[g]` | group M |
+| backward | `dA[s:e] = dC[s:e] @ B[g].T` | group M |
+| backward | `dB[g] = A[s:e].T @ dC[s:e]` | group K |
 
-Qwen3.8-Flash-Next 的 expert 权重 `W` 按 `[E, D_o, D_i]` 存储。`gate_up_proj` 为 `[512, 1280, 2560]`，`down_proj` 为 `[512, 2560, 640]`。[模型定义](../archived/model/qwen4_exp/modeling_qwen4_exp.py#L1023-L1036) · [Checkpoint 配置](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/config.json)
-
-backward 用 `T.gemm` 的 `transpose_B=True` 计算每个 expert 的 `dX = dY @ B.T`。权重梯度 kernel 用 `64 × 128` 的输出 tile 计算 `dB = X.T @ dY`，在每个 expert 的 token 归约尾块补零。
+group M 和 group K 按本次矩阵乘法的分组维度命名。计算 `dB` 时，原来 M 维上的 token 成了归约维度，每组产生一块权重梯度。空组的权重梯度为零。
 
 ```python
 from my_gemm import my_grouped_mm
 
-B = W.mT.contiguous()  # [E, D_i, D_o]
-y = my_grouped_mm(x, B, offs=offs)  # [T, D_o]
-y.backward(dy)  # x.grad [T, D_i]，W.grad [E, D_o, D_i]
+C = my_grouped_mm(A, B, offs=offs)
+C.backward(dC)  # A.grad 为 dA，B.grad 为 dB（A 和 B 均为需要梯度的叶子 tensor）
 ```
+
+Qwen3.8-Flash-Next 的 expert 权重 `W` 按 `[E, N, K]` 存储，使用前取 `B = W.mT.contiguous()`。`gate_up_proj` 为 `[512, 1280, 2560]`，`down_proj` 为 `[512, 2560, 640]`。[模型定义](../archived/model/qwen4_exp/modeling_qwen4_exp.py#L1023-L1036) · [Checkpoint 配置](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/config.json)
+
+#### Hopper 上的调度
+
+JIT 按 expert 数和特征宽度编译，M 在运行时传入。两个输入的首地址均按 16 字节对齐时，SM90 上的常用宽度可以使用 TMA 和 warp specialization。
+
+- group M 每个 CTA 只算一个输出 tile。CTA 扫描 `offs`，扣除前面各组尾块的虚拟 padding，找到实际起始行。完整 tile 通过 shared memory 写回，尾块只写当前 expert 的行。expert 数超过 64 或 `grid.y` 超过 65535 时，改用按 expert 分配 CTA 的通用路径。通用路径要求 `ceil(M / (128 × E)) <= 65535`。
+- group K 把组内完整的归约块放进流水线。余下的行单独加载、补零，避免读入下一个 expert。通用路径在每个归约块内做边界检查。
 
 ### 验证
 
-依赖 Python 3.12、PyTorch、TileLang 和 CUDA GPU。测试额外使用 pytest，在仓库根目录运行以下命令。
+在仓库根目录运行。测试依赖 PyTorch、TileLang、pytest 和 CUDA GPU。离线 autotune 和性能对比使用 SM90，其中性能对比还依赖 DeepGEMM。
 
 ```bash
 PYTHONPATH=src python -m pytest -q tests/my_gemm
+PYTHONPATH=src python tests/my_gemm/autotune_grouped_mm.py
+PYTHONPATH=src python tests/my_gemm/bench_grouped_mm.py
 ```
 
-2026-12-01 在单张 RTX PRO 5000 Blackwell（SM120）上使用 PyTorch `2.14.1+cu130`、TileLang `0.1.12` 通过全部 11 项测试。分组用例用逐 expert 的 CPU FP32 Linear 核对输出、`dX` 和 `dW`，覆盖空组、N tile 的尾块、权重连续性断言和 `grid.y` 的 65535 上限。日志位于 `$MY_DFS/work/mylws/outputs/my_gemm/20261201-fixed-grid.5fg258/pytest.log`。
+[离线 autotune](../tests/my_gemm/autotune_grouped_mm.py) 用 `tilelang.autotune` 搜索 `(BM, BN, BK, stages)`，按 shared memory 用量过滤后每项有 15 个候选。用有效的 `offs` 和 `torch.bmm` 参考结果校验。每行 `Best` 对应一组 shape 的一个算子。TileLang 默认缓存搜索结果，设置 `TILELANG_AUTO_TUNING_DISABLE_CACHE=1` 可重新搜索。正常调用不启动 autotune，也不依赖本地的调优缓存。
+
+默认配置为 `(64, 256, 32, 4)`。每个 expert 平均不超过 512 行时，group K 和输出宽度至少 4096 的 group M 改用 `(128, 256, 32, 4)`。在下述 12 组等长输入上，按同一轮 autotune 的计时，所选配置比每项最佳候选最多多耗时 0.77%。
+
+#### H20 实测
+
+2026-12-28，单张 H20，PyTorch `2.13.0+cu130`、TileLang `0.1.12`、CUDA Toolkit `13.0.88`、`sgl-deep-gemm==0.2.0`。15 项测试通过。另用 1、8、64 个 expert 验证不等长分组、空组和尾块的正确性。下表为 8 个 expert 均分 M 行的 BF16 输入。
+
+[benchmark](../tests/my_gemm/bench_grouped_mm.py) 先核对 `C`、`dA`、`dB` 相对 PyTorch 参考值的 L2 误差小于 0.005，预热 5 次，用 CUDA Event 测 7 组、每组 10 次，取每组平均耗时的中位数。计时不含 JIT 或 metadata 构造。表中每格为 **my_gemm / DeepGEMM**，单位 ms。
+
+- `dB` 计入 DeepGEMM 在 SM90 执行 group K 前清零累加器的时间。`dB_core` 把清零移到计时区间外。my_gemm 直接写出结果。
+- `backward` 对比 my_gemm 的 `torch.autograd.grad` 和 DeepGEMM 依次调用 `dA`、`dB`（含清零）。前者复用 forward 计算图，后者预分配输出。两者均不含向叶子 tensor 的 `.grad` 累加。
+
+| M | K | N | Fwd | dA | dB | dB_core | backward |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4096 | 2048 | 2048 | 0.2980 / 0.3073 | 0.2900 / 0.2862 | 0.3052 / 0.2998 | 0.3038 / 0.2777 | 0.5926 / 0.5887 |
+| 4096 | 2048 | 4096 | 0.5533 / 0.5265 | 0.5461 / 0.5603 | 0.5827 / 0.5705 | 0.5752 / 0.5281 | 1.1239 / 1.1283 |
+| 4096 | 4096 | 2048 | 0.5558 / 0.6013 | 0.5616 / 0.5299 | 0.5769 / 0.5695 | 0.5820 / 0.5297 | 1.1336 / 1.0960 |
+| 4096 | 4096 | 4096 | 1.0756 / 1.0416 | 1.0646 / 1.0357 | 1.1173 / 1.1045 | 1.1113 / 1.0259 | 2.1822 / 2.1368 |
+| 16384 | 2048 | 2048 | 1.0520 / 1.0394 | 1.0508 / 1.0395 | 1.0398 / 1.0628 | 1.0469 / 1.0412 | 2.0908 / 2.1002 |
+| 16384 | 2048 | 4096 | 2.0455 / 1.9978 | 2.0380 / 2.0635 | 2.0319 / 2.0423 | 2.0291 / 2.0003 | 4.0744 / 4.1004 |
+| 16384 | 4096 | 2048 | 2.0365 / 2.0605 | 2.0441 / 1.9974 | 2.0308 / 2.0420 | 2.0276 / 2.0001 | 4.0829 / 4.0373 |
+| 16384 | 4096 | 4096 | 3.9908 / 3.9668 | 4.0024 / 3.9966 | 4.0637 / 4.0302 | 4.0575 / 3.9488 | 8.0994 / 8.0231 |
+| 32768 | 2048 | 2048 | 2.0613 / 2.0119 | 2.0596 / 2.0123 | 2.0399 / 2.0987 | 2.0388 / 2.0768 | 4.1110 / 4.1098 |
+| 32768 | 2048 | 4096 | 4.0974 / 3.9429 | 4.0074 / 3.9944 | 3.9957 / 4.0404 | 3.9943 / 3.9983 | 8.0176 / 8.0367 |
+| 32768 | 4096 | 2048 | 4.0079 / 3.9943 | 4.0796 / 3.9419 | 4.0010 / 4.0398 | 3.9991 / 3.9977 | 8.0936 / 7.9788 |
+| 32768 | 4096 | 4096 | 8.0083 / 7.8360 | 8.0229 / 7.8388 | 7.9849 / 7.9224 | 7.9710 / 7.8412 | 16.0168 / 15.7545 |
+
+相对原版 `ec6f78d`，12 组吞吐量提升的几何平均值分别为 Fwd 14.8%、`dA` 13.9%、`dB` 15.1%、backward 14.6%。M 为 4096 时，Fwd（K=2048、N=4096）和 `dA`（K=4096、N=2048）比 DeepGEMM 多耗时 5.1% 和 6.0%。这个 M 下单看 `dB_core`，吞吐量是 DeepGEMM 的 91.0%～92.3%。
+
+日志位于 `$MY_DFS/work/mylws/outputs/my_gemm/h20-gpu2-40df77d0/`，对应 `head-ec6f78d.log`、`autotune-final.log`、`tests-and-benchmark.log` 和 `ragged.log`。
+
+#### Expert 间的 token 分布
+
+[查看均分与五种不均匀分布的逐项对照](my_gemm/README.md)，包括 12 组 shape 的原始耗时、相对吞吐量和相对均分的耗时变化。
+
+2026-12-29 在相同 H20 环境下复测。固定 8 个 expert 和总行数 M，对上面的 12 组 shape 分别测 6 种分布。每个非空 expert 都用独立矩阵乘法校验两种实现的 `C`、`dA`、`dB`，空组检查 `dB` 全零。15 项回归测试通过。
+
+```bash
+PYTHONPATH=src python tests/my_gemm/bench_grouped_mm.py \
+    --distribution uniform skewed heavy heavy_last empty ragged
+```
+
+下表为 my_gemm 相对 DeepGEMM 的有效吞吐量，按 12 组耗时比取几何平均。每个 shape 按有效 token 数比较，100% 表示两者耗时相同。
+
+| 分布 | 负载 | Fwd | dA | dB | dB_core | backward |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `uniform` | 均分 | 99.6% | 98.5% | 100.0% | 96.5% | 99.1% |
+| `skewed` | 最大组 25% | 99.4% | 98.6% | 103.8% | 100.3% | 101.1% |
+| `heavy` | 首组 50% | 99.6% | 98.6% | 106.9% | 103.3% | 102.7% |
+| `heavy_last` | 末组 50% | 99.6% | 98.6% | 101.2% | 97.8% | 99.9% |
+| `empty` | 首组 50%，两组为空 | 99.7% | 98.7% | 106.8% | 103.2% | 102.7% |
+| `ragged` | 不对齐尾块 | 99.6% | 99.6% | 106.4% | 103.0% | 103.0% |
+
+`heavy_last` 将 `heavy` 的分组顺序反转。另用同一批数据，按末组、首组、首组、末组的顺序交替计时。最大组在末位时 my_gemm 的 `dB` 耗时增加 2.4%～9.3%，将梯度按组反转后结果逐元素一致。
+
+`ragged` 在 `skewed` 的相邻组间移动少量 token。my_gemm 按原始 `offs` 计算。DeepGEMM 的输入按每组 128 行对齐，合计多算 512 行，计时不含补零打包和结果裁剪。日志位于 `$MY_DFS/work/mylws/outputs/my_gemm/h20-gpu2-0a373e08/`，包括 `all.log`、`reverse-order.log` 和 `pytest.log`。
 
 ## myfa
 

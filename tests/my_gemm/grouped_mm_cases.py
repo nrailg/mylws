@@ -1,4 +1,4 @@
-"""autotune 和 benchmark 共用的等长分组与 torch.bmm 参考结果。"""
+"""构造 grouped GEMM 输入，并为等长分组的 autotune 提供参考结果。"""
 
 from itertools import product
 
@@ -8,9 +8,14 @@ EXPERTS = 8
 SHAPES = list(product((4096, 16384, 32768), (2048, 4096), (2048, 4096)))
 
 
-def make_inputs(m: int, k: int, n: int) -> tuple[torch.Tensor, ...]:
-    assert m % EXPERTS == 0
-    offs = torch.arange(1, EXPERTS + 1, device='cuda', dtype=torch.int32) * (m // EXPERTS)
+def make_inputs(
+    m: int, k: int, n: int, *, sizes: list[int] | None = None
+) -> tuple[torch.Tensor, ...]:
+    if sizes is None:
+        assert m % EXPERTS == 0
+        sizes = [m // EXPERTS] * EXPERTS
+    assert len(sizes) == EXPERTS and sum(sizes) == m and min(sizes) >= 0
+    offs = torch.tensor(sizes, device='cuda', dtype=torch.int32).cumsum(0, dtype=torch.int32)
     a = torch.randn(m, k, device='cuda', dtype=torch.bfloat16)
     b = torch.randn(EXPERTS, k, n, device='cuda', dtype=torch.bfloat16)
     dc = torch.randn(m, n, device='cuda', dtype=torch.bfloat16)
