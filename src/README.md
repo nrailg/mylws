@@ -116,7 +116,7 @@ PYTHONPATH=src python tests/my_gemm/bench_grouped_mm.py
 
 [离线 autotune](../tests/my_gemm/autotune_grouped_mm.py) 用 `tilelang.autotune` 搜索 `(BM, BN, BK, stages)`，按 shared memory 用量过滤后每项有 15 个候选。用有效的 `offs` 和 `torch.bmm` 参考结果校验。每行 `Best` 对应一组 shape 的一个算子。TileLang 默认缓存搜索结果，设置 `TILELANG_AUTO_TUNING_DISABLE_CACHE=1` 可重新搜索。正常调用不启动 autotune，也不依赖本地的调优缓存。
 
-默认配置为 `(64, 256, 32, 4)`。每个 expert 平均不超过 512 行时，group K 和输出宽度至少 4096 的 group M 改用 `(128, 256, 32, 4)`。在下述 12 组等长输入上，按同一轮 autotune 的计时，所选配置比每项最佳候选最多多耗时 0.77%。
+通用 kernel、Hopper kernel 和 autotune 共用 [`BlockConfig(bm, bn, bk, num_stages)`](my_gemm/grouped_mm/tiles.py)。`threads` 由输出 tile 的面积决定。[Hopper](my_gemm/grouped_mm/hopper.py) 默认使用 `(64, 256, 32, 4)`。每个 expert 平均不超过 512 行时，group K 和输出宽度至少 4096 的 group M 改用 `(128, 256, 32, 4)`。在下述 12 组等长输入上，按同一轮 autotune 的计时，所选配置比每项最佳候选最多多耗时 0.77%。
 
 #### H20 实测
 

@@ -7,12 +7,13 @@ import torch
 from grouped_mm_cases import SHAPES, check, make_inputs, ref_c, ref_da, ref_db
 
 from my_gemm.grouped_mm import hopper
+from my_gemm.grouped_mm.tiles import BlockConfig
 
-# (BM, BN, BK, stages)。为各阶段输入和输出 tile 预留 shared memory。
+# 为各阶段输入和输出 tile 预留 shared memory。
 CONFIGS = [
-    {'config': (bm, bn, bk, stages)}
-    for bm, bn, bk, stages in product((64, 128), (128, 256), (32, 64), (3, 4))
-    if 2 * ((bm + bn) * bk * stages + bm * bn) <= 224 * 1024
+    {'config': BlockConfig(bm, bn, bk, num_stages)}
+    for bm, bn, bk, num_stages in product((64, 128), (128, 256), (32, 64), (3, 4))
+    if 2 * ((bm + bn) * bk * num_stages + bm * bn) <= 224 * 1024
 ]
 
 
@@ -37,7 +38,9 @@ def _tune(m: int, k: int, n: int) -> None:
         )(kernel)
         best = tuner.compile(*inputs, *args)
         check(best(*inputs), ref(*inputs))
-        print(f'Best {op:2} {m:5} {k:4} {n:4} {best.config["config"]} {best.latency:.4f} ms')
+        # TileLang 从 JSON cache 读回的配置是列表。
+        config = BlockConfig(*best.config['config'])
+        print(f'Best {op:2} {m:5} {k:4} {n:4} {config} {best.latency:.4f} ms')
 
 
 if __name__ == '__main__':

@@ -8,17 +8,22 @@ import torch
 from torch.autograd.function import FunctionCtx, once_differentiable
 
 from . import hopper
-from .tiles import compute_tile, copy_rows
+from .tiles import BlockConfig, compute_tile, copy_rows
 
 # TileLang grouped GEMM 示例，版权及 MIT 许可见 LICENSE.tilelang。
 # https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py
 
 
+_GROUPED_M_N128 = BlockConfig(bm=128, bn=128, bk=64, num_stages=2)
+_GROUPED_M_N256 = BlockConfig(bm=128, bn=256, bk=64, num_stages=2)
+_GROUPED_K = BlockConfig(bm=128, bn=128, bk=32, num_stages=2)
+
+
 @tilelang.jit(pass_configs={'tl.disable_tma_lower': True, 'tl.disable_warp_specialized': True})
-def _grouped_m_kernel(a, b, offs, block_n: int, transpose_b: bool):
+def _grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig):
     M = T.dynamic('M', T.int32)
     E, K, N = T.const('E, K, N')
-    BM, BN = 128, block_n
+    BM, BN = config.bm, config.bn
     a: T.Tensor((M, K), T.bfloat16)
     b: T.Tensor((E, N, K) if transpose_b else (E, K, N), T.bfloat16)
     offs: T.Tensor((E,), T.int32)
@@ -28,7 +33,7 @@ def _grouped_m_kernel(a, b, offs, block_n: int, transpose_b: bool):
     grid_y = T.ceildiv(M, BM * E)
     # 用 int64 检查 grid.y，避免上限乘上 expert 数时溢出。
     assert T.ceildiv(T.cast(M, T.int64), BM * E) <= 65_535, 'grid.y must be <= 65535'
-    with T.Kernel(grid_x, grid_y, E, threads=BN) as (b_x, b_y, expert):
+    with T.Kernel(grid_x, grid_y, E, threads=config.threads) as (b_x, b_y, expert):
         # 同一 expert 内，相邻 CTA 先沿 M 处理同一列的 tile，在 L2 复用权重。
         T.use_swizzle(panel_size=4)
         start = T.if_then_else(expert > 0, offs[expert - 1], 0)
@@ -38,22 +43,23 @@ def _grouped_m_kernel(a, b, offs, block_n: int, transpose_b: bool):
         tiles = T.max(0, T.ceildiv(end - start - b_y * BM, grid_y * BM))
         for tile in T.serial(tiles):
             row = start + (b_y + tile * grid_y) * BM
-            compute_tile(a, b, c, expert, row, end, col, (BM, BN, 64, 2), transpose_b, False)
+            compute_tile(a, b, c, expert, row, end, col, config, transpose_b, False)
 
     return c
 
 
 @tilelang.jit(pass_configs={'tl.disable_tma_lower': True, 'tl.disable_warp_specialized': True})
-def _grouped_k_kernel(a, dc, offs):
+def _grouped_k_kernel(a, dc, offs, config: BlockConfig):
     M = T.dynamic('M', T.int32)
     E, K, N = T.const('E, K, N')
-    BM, BN, BK = 128, 128, 32
+    BM, BN, BK, num_stages = config
     a: T.Tensor((M, K), T.bfloat16)
     dc: T.Tensor((M, N), T.bfloat16)
     offs: T.Tensor((E,), T.int32)
     db = T.empty((E, K, N), T.bfloat16)
 
-    with T.Kernel(T.ceildiv(K, BM), T.ceildiv(N, BN), E, threads=128) as (bx, by, expert):
+    grid_x, grid_y = T.ceildiv(K, BM), T.ceildiv(N, BN)
+    with T.Kernel(grid_x, grid_y, E, threads=config.threads) as (bx, by, expert):
         a_shared = T.alloc_shared((BK, BM), T.bfloat16)
         dc_shared = T.alloc_shared((BK, BN), T.bfloat16)
         acc = T.alloc_fragment((BM, BN), T.float32)
@@ -62,7 +68,7 @@ def _grouped_k_kernel(a, dc, offs):
         size = offs[expert] - start
         row, col = bx * BM, by * BN
         T.clear(acc)
-        for k in T.Pipelined(T.ceildiv(size, BK), num_stages=2):
+        for k in T.Pipelined(T.ceildiv(size, BK), num_stages=num_stages):
             offset = start + k * BK
             copy_rows(a, a_shared, offset, offs[expert], row)
             copy_rows(dc, dc_shared, offset, offs[expert], col)
@@ -88,8 +94,8 @@ def _grouped_m(
         if config is not None:
             return hopper.grouped_m_kernel(a, b, offs, transpose_b, config)
 
-        block_n = 256 if n >= 2048 else 128
-        return _grouped_m_kernel(a, b, offs, block_n, transpose_b)
+        config = _GROUPED_M_N256 if n >= 2048 else _GROUPED_M_N128
+        return _grouped_m_kernel(a, b, offs, transpose_b, config)
 
 
 def _grouped_k(a: torch.Tensor, dc: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
@@ -99,7 +105,7 @@ def _grouped_k(a: torch.Tensor, dc: torch.Tensor, offs: torch.Tensor) -> torch.T
         config = hopper.grouped_k_config(a, dc, offs.numel())
         if config is not None:
             return hopper.grouped_k_kernel(a, dc, offs, config)
-        return _grouped_k_kernel(a, dc, offs)
+        return _grouped_k_kernel(a, dc, offs, _GROUPED_K)
 
 
 class _GroupedMM(torch.autograd.Function):
