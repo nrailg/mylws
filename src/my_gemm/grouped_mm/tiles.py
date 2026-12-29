@@ -1,10 +1,10 @@
-"""Group M 和 Group K 的 Hopper 与通用 kernel 共用的 TileLang macro。"""
+"""各架构共用的 grouped GEMM TileLang macro。"""
 
 import tilelang.language as T
 
 
 @T.macro
-def _compute_tile(a, b, c, expert, row, end, col, config, transpose_b, hopper):
+def compute_tile(a, b, c, expert, row, end, col, config, transpose_b, use_tma_store):
     BM, BN, BK, stages = config
     K = a.shape[1]
     a_shared = T.alloc_shared((BM, BK), T.bfloat16)
@@ -20,7 +20,7 @@ def _compute_tile(a, b, c, expert, row, end, col, config, transpose_b, hopper):
         T.gemm(a_shared, b_shared, acc, transpose_B=transpose_b)
 
     if end - row >= BM:
-        if hopper:
+        if use_tma_store:
             # 通过 shared memory 用 TMA 写回完整 tile。
             c_shared = T.alloc_shared((BM, BN), T.bfloat16)
             T.copy(acc, c_shared)
@@ -34,7 +34,7 @@ def _compute_tile(a, b, c, expert, row, end, col, config, transpose_b, hopper):
 
 
 @T.macro
-def _copy_rows(src, tile, start, end, col):
+def copy_rows(src, tile, start, end, col):
     # 归约时不能读入下一个 expert 的行，尾块超出的部分补零。
     for i, j in T.Parallel(tile.shape[0], tile.shape[1]):
         tile[i, j] = T.if_then_else(start + i < end, src[start + i, col + j], 0)
