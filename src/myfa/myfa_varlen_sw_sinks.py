@@ -181,32 +181,35 @@ def myfa_varlen_sw_sinks_fwd(
         sinks: T.Tensor((HQ,), dtype),
         cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
         cu_seqlens_k: T.Tensor((B + 1,), torch.int32),
-        max_seqlen: T.int32,
+        max_seqlen_q: T.int32,
         lse: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
         o: T.Tensor((LQ, HQ, D), dtype),
     ):
         # 短 pack 按平均长度分配 CTA。TileLang 0.1.12 无法对这里的嵌套循环做
         # warp specialization，长序列仍让每个 CTA 只算一个 Q tile。
         if SHORT_PACK:
+            # LQ / (B * BLOCK_Q) = LQ / B / BLOCK_Q = AvgLen / BLOCK_Q，减少 CTA 数量，避免短序列的空 CTA。
+            # TODO 在 SM 比较多的情况下，当前的实现的并发度不足，需要通过 task 领取来提高并发度。
             T.annotate_pass_configs({tl.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
-            q_blocks = T.ceildiv(LQ, B * BLOCK_Q)
+            num_q_blocks = T.ceildiv(LQ, B * BLOCK_Q)
         else:
-            q_blocks = T.ceildiv(max_seqlen, BLOCK_Q)
+            num_q_blocks = T.ceildiv(max_seqlen_q, BLOCK_Q)
 
-        with T.Kernel(B, HQ, q_blocks, threads=threads) as (b_i, h_i, q_block):
+        with T.Kernel(B, HQ, num_q_blocks, threads=threads) as (b_i, h_i, q_block):
             lq = cu_seqlens_q[b_i + 1] - cu_seqlens_q[b_i]
             # causal 尾部的 Q tile 遍历更多 K，优先调度。短序列不处理空 tile。
             if SHORT_PACK:
                 count = T.ceildiv(lq, BLOCK_Q)
                 # 超过平均长度时，每个 CTA 以 q_blocks 为步长继续处理之前的 Q tile。
-                steps = T.ceildiv(T.max(0, count - q_block), q_blocks)
+                steps = T.ceildiv(T.max(0, count - q_block), num_q_blocks)
                 for step in T.serial(steps):
-                    q_idx = count - 1 - q_block - step * q_blocks
+                    q_idx = count - 1 - q_block - step * num_q_blocks
                     compute_tile(
                         q, k, v, sinks, cu_seqlens_q, cu_seqlens_k, lse, o, b_i, h_i, q_idx, lq
                     )
             else:
-                q_idx = q_blocks - 1 - q_block
+                # 让计算量大的 Q tile 优先执行，减少最后阶段 SM 的空闲时间；排队 Longest First。
+                q_idx = num_q_blocks - 1 - q_block
                 compute_tile(
                     q, k, v, sinks, cu_seqlens_q, cu_seqlens_k, lse, o, b_i, h_i, q_idx, lq
                 )
@@ -237,10 +240,14 @@ def myfa_varlen_sw_sinks_bwd_pre(
         o: T.Tensor((LQ, HQ, D), dtype),
         d_o: T.Tensor((LQ, HQ, D), dtype),
         cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
-        max_seqlen: T.int32,
+        max_seqlen_q: T.int32,
         delta: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
     ):
-        with T.Kernel(B, HQ, T.ceildiv(max_seqlen, BLOCK_Q), threads=threads) as (b_i, h_i, q_idx):
+        with T.Kernel(B, HQ, T.ceildiv(max_seqlen_q, BLOCK_Q), threads=threads) as (
+            b_i,
+            h_i,
+            q_idx,
+        ):
             o_frag = T.alloc_fragment((BLOCK_Q, D), dtype)
             d_o_frag = T.alloc_fragment((BLOCK_Q, D), dtype)
             acc_frag = T.alloc_fragment((BLOCK_Q, D), acc_dtype)
@@ -287,10 +294,14 @@ def myfa_varlen_sw_sinks_bwd_dsink(
         delta: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
         lse: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
         cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
-        max_seqlen: T.int32,
+        max_seqlen_q: T.int32,
         d_sinks: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
     ):
-        with T.Kernel(B, HQ, T.ceildiv(max_seqlen, BLOCK_Q), threads=threads) as (b_i, h_i, q_idx):
+        with T.Kernel(B, HQ, T.ceildiv(max_seqlen_q, BLOCK_Q), threads=threads) as (
+            b_i,
+            h_i,
+            q_idx,
+        ):
             lse_frag = T.alloc_fragment((BLOCK_Q,), acc_dtype)
             delta_frag = T.alloc_fragment((BLOCK_Q,), acc_dtype)
             sinks_frag = T.alloc_fragment((BLOCK_Q,), dtype)
@@ -353,7 +364,7 @@ def myfa_varlen_sw_sinks_bwd(
         v: T.Tensor((LK, HK, D), dtype),
         cu_seqlens_q: T.Tensor((B + 1,), torch.int32),
         cu_seqlens_k: T.Tensor((B + 1,), torch.int32),
-        max_seqlen: T.int32,
+        max_seqlen_k: T.int32,
         lse: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
         d_o: T.Tensor((LQ, HQ, D), dtype),
         delta: T.Tensor((B, HQ, MAX_OUT_L), acc_dtype),
@@ -361,7 +372,11 @@ def myfa_varlen_sw_sinks_bwd(
         d_k: T.Tensor((LK, HK, D), acc_dtype),
         d_v: T.Tensor((LK, HK, D), acc_dtype),
     ):
-        with T.Kernel(B, HQ, T.ceildiv(max_seqlen, BLOCK_K), threads=threads) as (b_i, h_i, k_idx):
+        with T.Kernel(B, HQ, T.ceildiv(max_seqlen_k, BLOCK_K), threads=threads) as (
+            b_i,
+            h_i,
+            k_idx,
+        ):
             q_sh = T.alloc_shared((BLOCK_Q, D), dtype)
             k_sh = T.alloc_shared((BLOCK_K, D), dtype)
             v_sh = T.alloc_shared((BLOCK_K, D), dtype)
@@ -370,9 +385,9 @@ def myfa_varlen_sw_sinks_bwd(
             delta_sh = T.alloc_shared((BLOCK_Q,), acc_dtype)
 
             p_t_frag = T.alloc_fragment((BLOCK_K, BLOCK_Q), acc_dtype)
-            p_t_cast = alloc_scores((BLOCK_K, BLOCK_Q), dtype)
+            p_t_cast_sh = alloc_scores((BLOCK_K, BLOCK_Q), dtype)
             d_p_t_frag = T.alloc_fragment((BLOCK_K, BLOCK_Q), acc_dtype)
-            d_s_t_cast = alloc_scores((BLOCK_K, BLOCK_Q), dtype)
+            d_s_t_cast_sh = alloc_scores((BLOCK_K, BLOCK_Q), dtype)
             d_q_frag = T.alloc_fragment((BLOCK_Q, D), acc_dtype)
             d_k_frag = T.alloc_fragment((BLOCK_K, D), acc_dtype)
             d_v_frag = T.alloc_fragment((BLOCK_K, D), acc_dtype)
@@ -464,8 +479,8 @@ def myfa_varlen_sw_sinks_bwd(
                     )
 
                     # dV = P^T @ dO
-                    T.copy(p_t_frag, p_t_cast)
-                    T.gemm(p_t_cast, d_o_sh, d_v_frag, policy=T.GemmWarpPolicy.FullRow)
+                    T.copy(p_t_frag, p_t_cast_sh)
+                    T.gemm(p_t_cast_sh, d_o_sh, d_v_frag, policy=T.GemmWarpPolicy.FullRow)
 
                     # dS = P * (dP - delta), shape [LQ, LK]
                     # dS^T = P^T * (dP^T - delta)
@@ -473,20 +488,20 @@ def myfa_varlen_sw_sinks_bwd(
                     T.copy(delta[b_i, h_i, q_beg : q_beg + BLOCK_Q], delta_sh)
                     for i, j in T.Parallel(BLOCK_K, BLOCK_Q):
                         ds = p_t_frag[i, j] * (d_p_t_frag[i, j] - delta_sh[j])
-                        d_s_t_cast[i, j] = ds * scaling
+                        d_s_t_cast_sh[i, j] = ds * scaling
 
                     # dK = (scaling * dS)^T @ Q
-                    T.gemm(d_s_t_cast, q_sh, d_k_frag, policy=T.GemmWarpPolicy.FullRow)
+                    T.gemm(d_s_t_cast_sh, q_sh, d_k_frag, policy=T.GemmWarpPolicy.FullRow)
 
                     # dQ = (scaling * dS) @ K，转置 dS 时需要 shared memory。
                     if hopper_tile:
-                        d_s_t_cast_sh = T.alloc_shared((BLOCK_K, BLOCK_Q), dtype)
-                        T.copy(d_s_t_cast, d_s_t_cast_sh)
+                        d_s_t_for_dq_sh = T.alloc_shared((BLOCK_K, BLOCK_Q), dtype)
+                        T.copy(d_s_t_cast_sh, d_s_t_for_dq_sh)
                     else:
-                        d_s_t_cast_sh = d_s_t_cast
+                        d_s_t_for_dq_sh = d_s_t_cast_sh
                     T.clear(d_q_frag)
                     T.gemm(
-                        d_s_t_cast_sh,
+                        d_s_t_for_dq_sh,
                         k_sh,
                         d_q_frag,
                         transpose_A=True,
@@ -549,7 +564,7 @@ def myfa_varlen_sw_sinks_forward(
     v,
     cu_seqlens_q,
     cu_seqlens_k,
-    max_seqlen,
+    max_seqlen_q,
     sinks=None,
     is_causal=True,
     window_size=None,
@@ -592,11 +607,11 @@ def myfa_varlen_sw_sinks_forward(
         SHORT_PACK=short_pack,
     )
     # LSE 的 padding 沿用 bwd_pre 的 64 行 tile，与 forward 的分块无关。
-    max_out_len = _round_up(max_seqlen, 64)
+    max_out_len = _round_up(max_seqlen_q, 64)
     lse = torch.zeros((batch_size, hq, max_out_len), device=q.device, dtype=torch.float32)
     # 显式传入 O，避免 TileLang 每次调用都推导动态输出 shape。
     o = torch.empty_like(q)
-    fwd_kernel(q, k, v, sinks, cu_seqlens_q, cu_seqlens_k, max_seqlen, lse, o)
+    fwd_kernel(q, k, v, sinks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, lse, o)
     return o, lse
 
 
@@ -606,7 +621,7 @@ def myfa_varlen_sw_sinks_backward(
     v,
     cu_seqlens_q,
     cu_seqlens_k,
-    max_seqlen,
+    max_seqlen_q,
     output,
     lse,
     doutput,
@@ -629,7 +644,7 @@ def myfa_varlen_sw_sinks_backward(
 
     bwd_pre_kernel = myfa_varlen_sw_sinks_bwd_pre(HQ=hq, D=d, dtype=dt)
     delta = torch.zeros_like(lse)
-    bwd_pre_kernel(output, doutput, cu_seqlens_q, max_seqlen, delta)
+    bwd_pre_kernel(output, doutput, cu_seqlens_q, max_seqlen_q, delta)
 
     hopper = torch.cuda.get_device_capability(q.device) == (9, 0)
     if block_config is None:
@@ -684,7 +699,7 @@ def myfa_varlen_sw_sinks_backward(
     d_sinks = None
     if has_sinks:
         dsink_kernel = myfa_varlen_sw_sinks_bwd_dsink(HQ=hq, dtype=dt)
-        d_sinks = dsink_kernel(sinks, delta, lse, cu_seqlens_q, max_seqlen).sum(0).sum(1)
+        d_sinks = dsink_kernel(sinks, delta, lse, cu_seqlens_q, max_seqlen_q).sum(0).sum(1)
 
     return d_q, d_k, d_v, d_sinks
 
@@ -699,7 +714,7 @@ class MyfaVarlenSwSinks(torch.autograd.Function):
         sinks,
         cu_seqlens_q,
         cu_seqlens_k,
-        max_seqlen,
+        max_seqlen_q,
         max_seqlen_k,
         is_causal,
         window_size,
@@ -716,7 +731,7 @@ class MyfaVarlenSwSinks(torch.autograd.Function):
             v,
             cu_seqlens_q,
             cu_seqlens_k,
-            max_seqlen,
+            max_seqlen_q,
             sinks=sinks,
             is_causal=is_causal,
             window_size=window_size,
@@ -724,7 +739,7 @@ class MyfaVarlenSwSinks(torch.autograd.Function):
         )
         ctx.save_for_backward(q, k, v, sinks_for_backward, cu_seqlens_q, cu_seqlens_k, o, lse)
         ctx.scaling = scaling
-        ctx.max_seqlen = max_seqlen
+        ctx.max_seqlen_q = max_seqlen_q
         ctx.max_seqlen_k = max_seqlen_k
         ctx.is_causal = is_causal
         ctx.window_size = window_size
@@ -734,7 +749,7 @@ class MyfaVarlenSwSinks(torch.autograd.Function):
     @staticmethod
     def backward(ctx, d_o, _d_lse=None):
         q, k, v, sinks, cu_seqlens_q, cu_seqlens_k, o, lse = ctx.saved_tensors
-        max_seqlen = ctx.max_seqlen
+        max_seqlen_q = ctx.max_seqlen_q
         is_causal = ctx.is_causal
         window_size = ctx.window_size
         d_q, d_k, d_v, d_sinks = myfa_varlen_sw_sinks_backward(
@@ -743,7 +758,7 @@ class MyfaVarlenSwSinks(torch.autograd.Function):
             v,
             cu_seqlens_q,
             cu_seqlens_k,
-            max_seqlen,
+            max_seqlen_q,
             o,
             lse,
             d_o,
@@ -763,7 +778,7 @@ def myfa_varlen_sw_sinks(
     v,
     cu_seqlens_q,
     cu_seqlens_k,
-    max_seqlen,
+    max_seqlen_q,
     max_seqlen_k,
     sinks=None,
     is_causal=True,
@@ -782,7 +797,7 @@ def myfa_varlen_sw_sinks(
         sinks,
         cu_seqlens_q,
         cu_seqlens_k,
-        max_seqlen,
+        max_seqlen_q,
         max_seqlen_k,
         is_causal,
         window_size,
