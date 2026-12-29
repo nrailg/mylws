@@ -350,8 +350,8 @@ def myfa_varlen_sw_sinks_bwd(
         assert window_size % BLOCK_K == 0
     groups = HQ // HK
     # 这个 tile 的 P 和 dS 可直接作为 WGMMA 的寄存器输入，dQ 可用 TMA reduce。
-    hopper_tile = D == 128 and BLOCK_Q == 64 and BLOCK_K == 128
-    alloc_scores = T.alloc_fragment if hopper_tile else T.alloc_shared
+    use_wgmma_rs_and_tma_reduce = D == 128 and BLOCK_Q == 64 and BLOCK_K == 128
+    alloc_scores = T.alloc_fragment if use_wgmma_rs_and_tma_reduce else T.alloc_shared
     B = T.dynamic('B', torch.int32)
     LQ = T.dynamic('LQ', torch.int32)
     LK = T.dynamic('LK', torch.int32)
@@ -413,13 +413,12 @@ def myfa_varlen_sw_sinks_bwd(
                     q_loop_start = 0
                 if window_size is not None:
                     q_loop_end = T.min(
-                        T.ceildiv(k_beg + BLOCK_K - q_offset + window_size - 1, BLOCK_Q),
+                        T.ceildiv((k_idx + 1) * BLOCK_K - q_offset + window_size, BLOCK_Q),
                         T.ceildiv(lq, BLOCK_Q),
                     )
                 else:
                     q_loop_end = T.ceildiv(lq, BLOCK_Q)
-                # prefix K 可能落在整个 Q 窗口左侧。
-                loop_range = T.max(q_loop_end - q_loop_start, 0)
+                loop_range = q_loop_end - q_loop_start
 
                 for q_local in T.Pipelined(loop_range, num_stages=num_stages):
                     q_actual = q_local + q_loop_start
@@ -494,7 +493,7 @@ def myfa_varlen_sw_sinks_bwd(
                     T.gemm(d_s_t_cast_sh, q_sh, d_k_frag, policy=T.GemmWarpPolicy.FullRow)
 
                     # dQ = (scaling * dS) @ K，转置 dS 时需要 shared memory。
-                    if hopper_tile:
+                    if use_wgmma_rs_and_tma_reduce:
                         d_s_t_for_dq_sh = T.alloc_shared((BLOCK_K, BLOCK_Q), dtype)
                         T.copy(d_s_t_cast_sh, d_s_t_for_dq_sh)
                     else:
@@ -509,7 +508,7 @@ def myfa_varlen_sw_sinks_bwd(
                     )
 
                     # 不同 K tile 对同一 dQ 有贡献，Hopper 用 TMA 从 shared memory 累加。
-                    if hopper_tile:
+                    if use_wgmma_rs_and_tma_reduce:
                         d_q_sh = T.alloc_shared((BLOCK_Q, D), acc_dtype)
                         T.copy(d_q_frag, d_q_sh)
                         T.atomic_add(d_q[q_beg_abs:q_end_abs, h_i, :], d_q_sh, use_tma=True)
