@@ -8,19 +8,21 @@ import torch
 from torch.autograd.function import FunctionCtx, once_differentiable
 
 from . import hopper
-from .tiles import BlockConfig, compute_tile, copy_rows
+from .tiles import BlockConfig, compute_tile, copy_rows, store_tile
 
-# TileLang grouped GEMM 示例，版权及 MIT 许可见 LICENSE.tilelang。
+# TileLang grouped GEMM 示例，版权及 MIT 许可见 ../LICENSE.tilelang。
 # https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py
 
 
+_GENERIC_PASSES = {'tl.disable_warp_specialized': True}
+# TileLang 0.1.12 在传入 autotune 候选前先生成 TIR，两个 kernel 都用通用配置作为默认值。
 _GROUPED_M_N128 = BlockConfig(bm=128, bn=128, bk=64, num_stages=2)
-_GROUPED_M_N256 = BlockConfig(bm=128, bn=256, bk=64, num_stages=2)
+_GROUPED_M_N256 = _GROUPED_M_N128._replace(bn=256)
 _GROUPED_K = BlockConfig(bm=128, bn=128, bk=32, num_stages=2)
 
 
-@tilelang.jit(pass_configs={'tl.disable_tma_lower': True, 'tl.disable_warp_specialized': True})
-def _grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig):
+@tilelang.jit
+def grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig = _GROUPED_M_N128):
     M = T.dynamic('M', T.int32)
     E, K, N = T.const('E, K, N')
     BM, BN = config.bm, config.bn
@@ -29,6 +31,11 @@ def _grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig):
     offs: T.Tensor((E,), T.int32)
     c = T.empty((M, N), T.bfloat16)
 
+    if config.use_tma:
+        hopper.grouped_m(a, b, offs, c, transpose_b, config)
+        return c
+
+    T.annotate_pass_configs(_GENERIC_PASSES)
     grid_x = T.ceildiv(N, BN)
     grid_y = T.ceildiv(M, BM * E)
     # 用 int64 检查 grid.y，避免上限乘上 expert 数时溢出。
@@ -43,21 +50,23 @@ def _grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig):
         tiles = T.max(0, T.ceildiv(end - start - b_y * BM, grid_y * BM))
         for tile in T.serial(tiles):
             row = start + (b_y + tile * grid_y) * BM
-            compute_tile(a, b, c, expert, row, end, col, config, transpose_b, False)
+            compute_tile(a, b, c, expert, row, end, col, config, transpose_b)
 
     return c
 
 
-@tilelang.jit(pass_configs={'tl.disable_tma_lower': True, 'tl.disable_warp_specialized': True})
-def _grouped_k_kernel(a, dc, offs, config: BlockConfig):
+@tilelang.jit
+def grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K):
     M = T.dynamic('M', T.int32)
     E, K, N = T.const('E, K, N')
-    BM, BN, BK, num_stages = config
+    BM, BN, BK, num_stages, use_tma = config
     a: T.Tensor((M, K), T.bfloat16)
     dc: T.Tensor((M, N), T.bfloat16)
     offs: T.Tensor((E,), T.int32)
     db = T.empty((E, K, N), T.bfloat16)
 
+    if not use_tma:
+        T.annotate_pass_configs(_GENERIC_PASSES)
     grid_x, grid_y = T.ceildiv(K, BM), T.ceildiv(N, BN)
     with T.Kernel(grid_x, grid_y, E, threads=config.threads) as (bx, by, expert):
         a_shared = T.alloc_shared((BK, BM), T.bfloat16)
@@ -65,16 +74,26 @@ def _grouped_k_kernel(a, dc, offs, config: BlockConfig):
         acc = T.alloc_fragment((BM, BN), T.float32)
 
         start = T.if_then_else(expert > 0, offs[expert - 1], 0)
-        size = offs[expert] - start
+        end = offs[expert]
+        size = end - start
         row, col = bx * BM, by * BN
         T.clear(acc)
-        for k in T.Pipelined(T.ceildiv(size, BK), num_stages=num_stages):
+        # TMA 只搬完整的归约块，通用路径逐块检查 expert 边界。
+        tiles = size // BK if use_tma else T.ceildiv(size, BK)
+        for k in T.Pipelined(tiles, num_stages=num_stages):
             offset = start + k * BK
-            copy_rows(a, a_shared, offset, offs[expert], row)
-            copy_rows(dc, dc_shared, offset, offs[expert], col)
+            if use_tma:
+                T.copy(a[offset, row], a_shared)
+                T.copy(dc[offset, col], dc_shared)
+            else:
+                copy_rows(a, a_shared, offset, end, row)
+                copy_rows(dc, dc_shared, offset, end, col)
             T.gemm(a_shared, dc_shared, acc, transpose_A=True)
 
-        T.copy(acc, db[expert, row, col])
+        if use_tma and size % BK != 0:
+            tail = start + tiles * BK
+            hopper.grouped_k_tail(a, dc, acc, tail, end, row, col, BK)
+        store_tile(acc, db, (expert, row, col), use_tma)
 
     return db
 
@@ -90,22 +109,24 @@ def _grouped_m(
     if a.size(0) == 0:
         return a.new_empty((0, n))
     with torch.cuda.device(a.device):
-        config = hopper.grouped_m_config(a, b, n)
-        if config is not None:
-            return hopper.grouped_m_kernel(a, b, offs, transpose_b, config)
-
-        config = _GROUPED_M_N256 if n >= 2048 else _GROUPED_M_N128
-        return _grouped_m_kernel(a, b, offs, transpose_b, config)
+        generic_config = _GROUPED_M_N256 if n >= 2048 else _GROUPED_M_N128
+        config = hopper.grouped_m_config(a, b, n) or generic_config
+        return grouped_m_kernel(a, b, offs, transpose_b, config)
 
 
 def _grouped_k(a: torch.Tensor, dc: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     if a.size(0) == 0:
         return a.new_zeros((offs.numel(), a.size(1), dc.size(1)))
     with torch.cuda.device(a.device):
-        config = hopper.grouped_k_config(a, dc, offs.numel())
-        if config is not None:
-            return hopper.grouped_k_kernel(a, dc, offs, config)
-        return _grouped_k_kernel(a, dc, offs, _GROUPED_K)
+        config = hopper.grouped_k_config(a, dc, offs.numel()) or _GROUPED_K
+        return grouped_k_kernel(a, dc, offs, config)
+
+
+def _aligned_contiguous(x: torch.Tensor) -> torch.Tensor:
+    # 连续切片也可能有 storage offset。通用 kernel 的向量访存和 TMA 都要求地址对齐。
+    if x.data_ptr() % 16:
+        return x.clone(memory_format=torch.contiguous_format)
+    return x.contiguous()
 
 
 class _GroupedMM(torch.autograd.Function):
@@ -132,7 +153,7 @@ class _GroupedMM(torch.autograd.Function):
         # md $$\nabla_{A_e} = \nabla_{C_e} B_e^\top$$
         # md $$\nabla_{B_e} = A_e^\top \nabla_{C_e}$$
         a, b, offs = ctx.saved_tensors
-        dc = dc.contiguous()
+        dc = _aligned_contiguous(dc)
         da = None
         if ctx.needs_input_grad[0]:
             da = _grouped_m(dc, b, offs, transpose_b=True)
@@ -151,4 +172,7 @@ def my_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, *, offs: torch.Tenso
     experts, weight_k, n = mat_b.shape
     assert experts == offs.numel() and experts > 0
     assert k == weight_k and min(k, n) > 0
-    return _GroupedMM.apply(mat_a.contiguous(), mat_b, offs)
+    if mat_a.size(0) > 0:
+        mat_a = _aligned_contiguous(mat_a)
+        mat_b = _aligned_contiguous(mat_b)
+    return _GroupedMM.apply(mat_a, mat_b, offs)

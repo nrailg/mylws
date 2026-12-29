@@ -6,12 +6,12 @@ import tilelang
 import torch
 from grouped_mm_cases import SHAPES, check, make_inputs, ref_c, ref_da, ref_db
 
-from my_gemm.grouped_mm import hopper
+from my_gemm.grouped_mm import grouped_k_kernel, grouped_m_kernel
 from my_gemm.grouped_mm.tiles import BlockConfig
 
 # 为各阶段输入和输出 tile 预留 shared memory。
 CONFIGS = [
-    {'config': BlockConfig(bm, bn, bk, num_stages)}
+    {'config': BlockConfig(bm, bn, bk, num_stages, use_tma=True)}
     for bm, bn, bk, num_stages in product((64, 128), (128, 256), (32, 64), (3, 4))
     if 2 * ((bm + bn) * bk * num_stages + bm * bn) <= 224 * 1024
 ]
@@ -21,9 +21,9 @@ def _tune(m: int, k: int, n: int) -> None:
     a, b, dc, offs = make_inputs(m, k, n)
 
     for op, kernel, inputs, args, ref in (
-        ('C', hopper.grouped_m_kernel, (a, b, offs), (False,), ref_c),
-        ('dA', hopper.grouped_m_kernel, (dc, b, offs), (True,), ref_da),
-        ('dB', hopper.grouped_k_kernel, (a, dc, offs), (), ref_db),
+        ('C', grouped_m_kernel, (a, b, offs), (False,), ref_c),
+        ('dA', grouped_m_kernel, (dc, b, offs), (True,), ref_da),
+        ('dB', grouped_k_kernel, (a, dc, offs), (), ref_db),
     ):
         # 随机生成的 offs 不能表示有效分组，显式传入本轮的输入。
         tuner = tilelang.autotune(

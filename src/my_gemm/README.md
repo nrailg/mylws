@@ -2,7 +2,7 @@
 
 2026-12-29 · 单张 NVIDIA H20 · BF16 · 8 个 expert · 12 组 shape · 6 种 token 分布
 
-[交互对照表](h20-grouped-gemm.html) · [入口与通用 kernel](grouped_mm/__init__.py) · [Hopper kernel](grouped_mm/hopper.py) · [共用 macro](grouped_mm/tiles.py) · [Benchmark](../../tests/my_gemm/bench_grouped_mm.py) · [接口与调度](../README.md#my_grouped_mm)
+[交互对照表](h20-grouped-gemm.html) · [入口与两个 kernel](grouped_mm/__init__.py) · [Hopper 配置与调度](grouped_mm/hopper.py) · [共用 macro](grouped_mm/tiles.py) · [Benchmark](../../tests/my_gemm/bench_grouped_mm.py) · [接口与调度](../README.md#my_grouped_mm)
 
 在浏览器中打开本地交互对照表，可按算子或分布查看原始耗时、相对 DeepGEMM 的有效吞吐量，以及两种实现各自相对均分的耗时变化。
 
@@ -181,3 +181,9 @@ PYTHONPATH=src python tests/my_gemm/bench_grouped_mm.py \
 本轮使用 PyTorch `2.13.0+cu130`、TileLang `0.1.12`、CUDA Toolkit `13.0.88` 和 `sgl-deep-gemm==0.2.0`。每个非空 expert 的 `C`、`dA`、`dB` 都与独立的 PyTorch 矩阵乘法对照，相对 L2 误差小于 0.005。空组检查 `dB` 全零。
 
 预热 5 次后用 CUDA Event 测 7 轮，每轮 10 次，取各轮单次平均耗时的中位数。排除 JIT、metadata 构造、输入打包和结果裁剪。动态路由和跨 GPU 通信未计时。
+
+### 重构回归
+
+2026-12-30 在同一 H20 环境中通过 17 项测试。对上述 12 组 shape 和 6 种分布，`C`、`dA`、`dB` 与重构前的 `ea4f1b9` 逐元素一致。
+
+对 `my_grouped_mm` 的 Fwd、单独求 `dA`、单独求 `dB` 和完整 backward 分别计时。预热 5 次后，用 CUDA Event 交替测两个版本，每版 8 轮、每轮 5 次，取每轮平均耗时的中位数。各项耗时比的几何平均变化均小于 0.01%，288 项中最大增幅约为 0.115%。逐项数据和脚本位于 `$MY_DFS/work/mylws/outputs/my_gemm/20261230-grouped-mm/`。

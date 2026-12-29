@@ -71,6 +71,22 @@ def test_noncontiguous_weight() -> None:
         my_grouped_mm(x, w.mT, offs=offs)
 
 
+@pytest.mark.parametrize('width', [128, 2048])
+def test_misaligned_views(width: int) -> None:
+    """A、B 和 dC 都连续，但首地址比 16 字节对齐位置偏移一个 BF16。"""
+    data = torch.empty(3 * width * width + 1, device='cuda', dtype=torch.bfloat16)
+    a, b, dc = data[1:].view(3, width, width)
+    a.fill_(1).requires_grad_()
+    b = b.fill_(2).unsqueeze(0).requires_grad_()
+    dc.fill_(3)
+    offs = torch.tensor([width], device='cuda', dtype=torch.int32)
+    c = my_grouped_mm(a, b, offs=offs)
+    da, db = torch.autograd.grad(c, (a, b), dc)
+    assert (c == 2 * width).all()
+    assert (da == 6 * width).all()
+    assert (db == 3 * width).all()
+
+
 def test_grid_y_limit() -> None:
     """单个 expert 的 M tile 数决定 grid.y。"""
     tokens = 65_535 * 128
