@@ -5,7 +5,11 @@ import math
 import pytest
 import torch
 
-from myfa.myfa_varlen_sw_sinks import myfa_varlen_sw_sinks
+from myfa.myfa_varlen_sw_sinks import (
+    myfa_varlen_sw_sinks,
+    myfa_varlen_sw_sinks_backward,
+    myfa_varlen_sw_sinks_forward,
+)
 
 
 def ref_varlen_attn(
@@ -17,7 +21,9 @@ def ref_varlen_attn(
     sinks=None,
     is_causal=True,
     window_size=None,
-):
+    *,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Reference implementation for varlen GQA attention with SWA and sinks."""
     total_q, HQ, d = q.shape
     _, HK, _ = k.shape
@@ -26,6 +32,8 @@ def ref_varlen_attn(
     batch_size = len(cu_seqlens_q) - 1
 
     output = torch.zeros_like(q)
+    if return_lse:
+        lse = torch.empty(total_q, HQ, device=q.device, dtype=torch.float32)
 
     for b in range(batch_size):
         q_start = int(cu_seqlens_q[b])
@@ -64,6 +72,12 @@ def ref_varlen_attn(
 
         logits = logits + mask[None, None, :, :]
 
+        if return_lse:
+            seq_lse = logits.logsumexp(dim=-1).reshape(HQ, q_len).T
+            if sinks is not None:
+                seq_lse = torch.logaddexp(seq_lse, sinks.float())
+            lse[q_start:q_end] = seq_lse
+
         if sinks is not None:
             sinks_expanded = sinks.view(HK, groups, 1, 1).float()
             logits_max = torch.max(logits, dim=-1, keepdim=True).values
@@ -79,6 +93,8 @@ def ref_varlen_attn(
         out = out.reshape(q_len, HQ, d).to(q.dtype)
         output[q_start:q_end] = out
 
+    if return_lse:
+        return output, lse
     return output
 
 
@@ -207,6 +223,51 @@ def _check(tag, a, b, atol_avg=0.01, atol_max=0.05):
     print(f'{tag} | avg {avg:.6e} | max {mx:.6e}')
     assert avg < atol_avg, f'{tag} avg {avg} >= {atol_avg}'
     assert mx < atol_max, f'{tag} max {mx} >= {atol_max}'
+
+
+@pytest.mark.parametrize('window_size', [None, 128])
+@pytest.mark.parametrize(
+    'q_lens,k_lens,has_sinks',
+    [
+        ([1, 129, 513, 63], [1, 257, 513, 192], True),
+        ([1024, 1153], [1024, 1282], False),
+    ],
+)
+def test_bf16_packed_gqa(q_lens, k_lens, has_sinks, window_size):
+    """用 FP32 对照两种 Q 调度下的 BF16 输出、有效 LSE 和梯度，覆盖非对齐的 KV 前缀。"""
+    q, k, v, sinks, cu_q, cu_k, longest = _make_inputs(
+        q_lens, HQ=8, HK=2, d=128, seqlens_k=k_lens, dtype=torch.bfloat16
+    )
+    if not has_sinks:
+        sinks = None
+    inputs = (q, k, v, sinks) if has_sinks else (q, k, v)
+    ref_inputs = [x.float().requires_grad_() for x in inputs]
+    ref_o, ref_lse = ref_varlen_attn(
+        *ref_inputs[:3],
+        cu_q,
+        cu_k,
+        sinks=ref_inputs[3] if has_sinks else None,
+        window_size=window_size,
+        return_lse=True,
+    )
+    args = (q, k, v, cu_q, cu_k, longest)
+    o, lse = myfa_varlen_sw_sinks_forward(*args, sinks=sinks, window_size=window_size)
+    _check('O', o.float(), ref_o)
+    # LSE 仍按 64 对齐，即使 forward 一次处理 128 行。
+    assert lse.shape == (len(q_lens), 8, math.ceil(longest / 64) * 64)
+    for b, expected in enumerate(ref_lse.split(q_lens)):
+        torch.testing.assert_close(lse[b, :, : len(expected)], expected.T, atol=1e-3, rtol=0)
+
+    generator = torch.Generator(device='cuda').manual_seed(42)
+    do = torch.randn(o.shape, device=o.device, dtype=o.dtype, generator=generator)
+    ref_grads = torch.autograd.grad(ref_o, ref_inputs, do.float())
+    grads = myfa_varlen_sw_sinks_backward(
+        *args, o, lse, do, sinks=sinks, window_size=window_size, max_seqlen_k=max(k_lens)
+    )
+    for name, grad, ref in zip(('dQ', 'dK', 'dV', 'dSinks'), grads, ref_grads):
+        relative_error = (grad.float() - ref).norm() / ref.norm()
+        limit = 0.04 if name == 'dSinks' else 0.012
+        assert relative_error < limit, (name, relative_error.item())
 
 
 @pytest.mark.parametrize('case', CASES, ids=[_case_tag(c) for c in CASES])
