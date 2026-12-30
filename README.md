@@ -9,6 +9,7 @@ Lightweight implementations and examples for personal learning.
 
 ## Examples
 
+- [Elastic SFT with TorchFT](examples/sft_trainer_ft/README.md) trains Qwen2.5-Math with FSDP2, drops and rejoins a replica from an external launcher, and checks loss and gradients against a single replica.
 - [AllGather + GEMM](examples/ag_gemm/README.md) pipelines NCCL AllGather with GEMM and shows how to measure SM contention.
 - [AllGather context parallelism](examples/context_parallel_all_gather/README.md) overlaps KV head-group communication with BSHD FlashAttention-3/4 forward and compares serial, async, and full Gather execution.
 - [NCCL window registration](examples/nccl-wnd-reg/README.md) demonstrates symmetric windows and measures AllGather latency in C++.

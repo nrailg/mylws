@@ -12,13 +12,13 @@ from .tile_ops import BlockConfig, compute_tile, copy_rows, store_tile
 
 _GENERIC_PASSES = {'tl.disable_warp_specialized': True}
 # TileLang 0.1.12 在传入 autotune 候选前先生成 TIR，两个 kernel 都用通用配置作为默认值。
-_GROUPED_M_N128 = BlockConfig(bm=128, bn=128, bk=64, num_stages=2)
-_GROUPED_M_N256 = _GROUPED_M_N128._replace(bn=256)
-_GROUPED_K = BlockConfig(bm=128, bn=128, bk=32, num_stages=2)
+_GROUPED_M_N128_CFG = BlockConfig(bm=128, bn=128, bk=64, num_stages=2)
+_GROUPED_M_N256_CFG = BlockConfig(bm=128, bn=256, bk=64, num_stages=2)
+_GROUPED_K_CFG = BlockConfig(bm=128, bn=128, bk=32, num_stages=2)
 
 
 @tilelang.jit
-def grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig = _GROUPED_M_N128):
+def _grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig = _GROUPED_M_N128_CFG):
     M = T.dynamic('M', T.int32)
     E, K, N = T.const('E, K, N')
     BM, BN = config.bm, config.bn
@@ -52,7 +52,7 @@ def grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig = _GROUP
 
 
 @tilelang.jit
-def grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K):
+def _grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K_CFG):
     M = T.dynamic('M', T.int32)
     E, K, N = T.const('E, K, N')
     BM, BN, BK, num_stages, use_tma = config
@@ -105,23 +105,24 @@ def _grouped_m(
     if a.size(0) == 0:
         return a.new_empty((0, n))
     with torch.cuda.device(a.device):
-        generic_config = _GROUPED_M_N256 if n >= 2048 else _GROUPED_M_N128
+        generic_config = _GROUPED_M_N256_CFG if n >= 2048 else _GROUPED_M_N128_CFG
         config = hopper.grouped_m_config(a, b, n) or generic_config
-        return grouped_m_kernel(a, b, offs, transpose_b, config)
+        return _grouped_m_kernel(a, b, offs, transpose_b, config)
 
 
 def _grouped_k(a: torch.Tensor, dc: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     if a.size(0) == 0:
         return a.new_zeros((offs.numel(), a.size(1), dc.size(1)))
     with torch.cuda.device(a.device):
-        config = hopper.grouped_k_config(a, dc, offs.numel()) or _GROUPED_K
-        return grouped_k_kernel(a, dc, offs, config)
+        config = hopper.grouped_k_config(a, dc, offs.numel()) or _GROUPED_K_CFG
+        return _grouped_k_kernel(a, dc, offs, config)
 
 
 def _aligned_contiguous(x: torch.Tensor) -> torch.Tensor:
     # 连续切片也可能有 storage offset。通用 kernel 的向量访存和 TMA 都要求地址对齐。
-    if x.data_ptr() % 16:
-        return x.clone(memory_format=torch.contiguous_format)
+    # if x.data_ptr() % 16:
+    #     return x.clone(memory_format=torch.contiguous_format)
+    assert x.data_ptr() % 16 == 0
     return x.contiguous()
 
 

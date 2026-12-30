@@ -6,15 +6,15 @@ import torch
 from .tile_ops import BlockConfig, compute_tile, copy_rows
 
 # H20 离线 autotune 选出的配置，见 tests/my_gemm/autotune_grouped_mm.py。
-_TILE_M64 = BlockConfig(bm=64, bn=256, bk=32, num_stages=4, use_tma=True)
-_TILE_M128 = _TILE_M64._replace(bm=128)
+_TILE_M64_CFG = BlockConfig(bm=64, bn=256, bk=32, num_stages=4, use_tma=True)
+_TILE_M128_CFG = _TILE_M64_CFG._replace(bm=128)
 
 
 def grouped_m_config(a: torch.Tensor, b: torch.Tensor, n: int) -> BlockConfig | None:
     """为 C 或 dA 选择 tile。n 是输出列数，不满足 Hopper 条件时返回 None。"""
     m, k = a.shape
     experts = b.size(0)
-    config = _TILE_M128 if n >= 4096 and m <= 512 * experts else _TILE_M64
+    config = _TILE_M128_CFG if n >= 4096 and m <= 512 * experts else _TILE_M64_CFG
     # 每个 CTA 都要扫描 offs，expert 多时沿用按 expert 分配的 grid。
     grid_y = (m + config.bm - 1) // config.bm + experts - 1
     if experts > 64 or grid_y > 65_535:
@@ -26,7 +26,7 @@ def grouped_m_config(a: torch.Tensor, b: torch.Tensor, n: int) -> BlockConfig | 
 def grouped_k_config(a: torch.Tensor, dc: torch.Tensor, experts: int) -> BlockConfig | None:
     """按平均归约长度为 dB 选择 tile，无须从 GPU 读回各组的行数。"""
     k, n = a.size(1), dc.size(1)
-    config = _TILE_M128 if a.size(0) <= 512 * experts else _TILE_M64
+    config = _TILE_M128_CFG if a.size(0) <= 512 * experts else _TILE_M64_CFG
     full_tiles = min(k, n) >= 2048 and k % config.bm == 0 and n % config.bn == 0
     return config if full_tiles and torch.cuda.get_device_capability(a.device) == (9, 0) else None
 
