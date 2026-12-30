@@ -14,7 +14,7 @@ _GENERIC_PASSES = {'tl.disable_warp_specialized': True}
 # TileLang 0.1.12 在传入 autotune 候选前先生成 TIR，两个 kernel 都用通用配置作为默认值。
 _GROUPED_M_N128_CFG = BlockConfig(bm=128, bn=128, bk=64, num_stages=2)
 _GROUPED_M_N256_CFG = BlockConfig(bm=128, bn=256, bk=64, num_stages=2)
-_GROUPED_K_CFG = BlockConfig(bm=128, bn=128, bk=32, num_stages=2)
+_GROUPED_K_CFG = BlockConfig(bm=32, bn=128, bk=128, num_stages=2)
 
 
 @tilelang.jit
@@ -47,7 +47,6 @@ def _grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig = _GROU
         for m_tile_i in T.serial(num_m_tiles):
             row = start + (b_y + m_tile_i * grid_y) * BM
             compute_tile(a, b, c, expert, row, end, col, config, transpose_b)
-
     return c
 
 
@@ -63,21 +62,24 @@ def _grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K_CFG):
 
     if not use_tma:
         T.annotate_pass_configs(_GENERIC_PASSES)
-    grid_x, grid_y = T.ceildiv(K, BM), T.ceildiv(N, BN)
-    with T.Kernel(grid_x, grid_y, E, threads=config.threads) as (bx, by, expert):
-        a_shared = T.alloc_shared((BK, BM), T.bfloat16)
-        dc_shared = T.alloc_shared((BK, BN), T.bfloat16)
-        acc = T.alloc_fragment((BM, BN), T.float32)
+    grid_x, grid_y = T.ceildiv(K, BK), T.ceildiv(N, BN)
+    # dB 的输出 tile 是 BK × BN，沿 M 归约。
+    threads = 128 if BK * BN <= 128 * 128 else 256
+    with T.Kernel(grid_x, grid_y, E, threads=threads) as (bx, by, expert):
+        a_shared = T.alloc_shared((BM, BK), T.bfloat16)
+        dc_shared = T.alloc_shared((BM, BN), T.bfloat16)
+        acc = T.alloc_fragment((BK, BN), T.float32)
 
         start = T.if_then_else(expert > 0, offs[expert - 1], 0)
         end = offs[expert]
         size = end - start
-        row, col = bx * BM, by * BN
+        row, col = bx * BK, by * BN
         T.clear(acc)
+
         # TMA 只搬完整的归约块，通用路径逐块检查 expert 边界。
-        num_m_tiles = size // BK if use_tma else T.ceildiv(size, BK)
+        num_m_tiles = size // BM if use_tma else T.ceildiv(size, BM)
         for m_tile_i in T.Pipelined(num_m_tiles, num_stages=num_stages):
-            offset = start + m_tile_i * BK
+            offset = start + m_tile_i * BM
             if use_tma:
                 T.copy(a[offset, row], a_shared)
                 T.copy(dc[offset, col], dc_shared)
@@ -86,9 +88,9 @@ def _grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K_CFG):
                 copy_rows(dc, dc_shared, offset, end, col)
             T.gemm(a_shared, dc_shared, acc, transpose_A=True)
 
-        if use_tma and size % BK != 0:
-            tail = start + num_m_tiles * BK
-            hopper.grouped_k_tail(a, dc, acc, tail, end, row, col, BK)
+        if use_tma and size % BM != 0:
+            tail = start + num_m_tiles * BM
+            hopper.grouped_k_tail(a, dc, acc, tail, end, row, col, BM)
         store_tile(acc, db, (expert, row, col), use_tma)
 
     return db
@@ -154,7 +156,9 @@ class _GroupedMM(torch.autograd.Function):
         da = None
         if ctx.needs_input_grad[0]:
             da = _grouped_m(dc, b, offs, transpose_b=True)
-        db = _grouped_k(a, dc, offs) if ctx.needs_input_grad[1] else None
+        db = None
+        if ctx.needs_input_grad[1]:
+            db = _grouped_k(a, dc, offs)
         return da, db, None
 
 

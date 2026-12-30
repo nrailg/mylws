@@ -116,7 +116,7 @@ PYTHONPATH=src python tests/my_gemm/autotune_grouped_mm.py
 PYTHONPATH=src python tests/my_gemm/bench_grouped_mm.py
 ```
 
-[离线 autotune](../tests/my_gemm/autotune_grouped_mm.py) 为每组 shape 的每个算子搜索 15 组 `(BM, BN, BK, num_stages)`。正常调用直接使用 [H20 上选好的配置](my_gemm/grouped_mm/hopper.py)，无需调优缓存。Hopper 路径默认使用 `(64, 256, 32, 4)`。当每个 expert 平均不超过 512 行时，group K 和输出宽度至少为 4096 的 group M 将 BM 调到 128。
+[离线 autotune](../tests/my_gemm/autotune_grouped_mm.py) 为每组 shape 的每个算子搜索 15 组 `(BM, BN, BK, num_stages)`。正常调用直接使用 [H20 上选好的配置](my_gemm/grouped_mm/hopper.py)，无需调优缓存。Hopper 上，group M 默认用 `(64, 256, 32, 4)`，group K 默认用 `(32, 256, 64, 4)`。每个 expert 平均不超过 512 行时，group K 把 BK 调到 128，输出宽度至少为 4096 的 group M 把 BM 调到 128。
 
 [H20 性能对照表与复测方法](my_gemm/README.md) 覆盖 12 组 shape 和 6 种 token 分布，包含 Fwd、`dA`、`dB` 和完整 backward 的耗时。
 

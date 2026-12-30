@@ -9,12 +9,13 @@ from grouped_mm_cases import SHAPES, check, make_inputs, ref_c, ref_da, ref_db
 from my_gemm.grouped_mm import _grouped_k_kernel, _grouped_m_kernel
 from my_gemm.grouped_mm.tile_ops import BlockConfig
 
-# 为各阶段输入和输出 tile 预留 shared memory。
-CONFIGS = [
-    {'config': BlockConfig(bm, bn, bk, num_stages, use_tma=True)}
-    for bm, bn, bk, num_stages in product((64, 128), (128, 256), (32, 64), (3, 4))
-    if 2 * ((bm + bn) * bk * num_stages + bm * bn) <= 224 * 1024
-]
+# dB 的输出为 K × N，归约维度是 M。
+CONFIGS_M = []
+CONFIGS_K = []
+for rows, bn, reduction, stages in product((64, 128), (128, 256), (32, 64), (3, 4)):
+    if 2 * ((rows + bn) * reduction * stages + rows * bn) <= 224 * 1024:
+        CONFIGS_M.append({'config': BlockConfig(rows, bn, reduction, stages, use_tma=True)})
+        CONFIGS_K.append({'config': BlockConfig(reduction, bn, rows, stages, use_tma=True)})
 
 
 def _tune(m: int, k: int, n: int) -> None:
@@ -27,7 +28,7 @@ def _tune(m: int, k: int, n: int) -> None:
     ):
         # 随机生成的 offs 不能表示有效分组，显式传入本轮的输入。
         tuner = tilelang.autotune(
-            configs=CONFIGS,
+            configs=CONFIGS_K if op == 'dB' else CONFIGS_M,
             supply_prog=lambda params, inputs=inputs: inputs,
             ref_prog=ref,
             rtol=1 / 128,
