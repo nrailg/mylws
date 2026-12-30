@@ -71,20 +71,14 @@ def test_noncontiguous_weight() -> None:
         my_grouped_mm(x, w.mT, offs=offs)
 
 
-@pytest.mark.parametrize('width', [128, 2048])
-def test_misaligned_views(width: int) -> None:
-    """A、B 和 dC 都连续，但首地址比 16 字节对齐位置偏移一个 BF16。"""
-    data = torch.empty(3 * width * width + 1, device='cuda', dtype=torch.bfloat16)
-    a, b, dc = data[1:].view(3, width, width)
-    a.fill_(1).requires_grad_()
-    b = b.fill_(2).unsqueeze(0).requires_grad_()
-    dc.fill_(3)
-    offs = torch.tensor([width], device='cuda', dtype=torch.int32)
-    c = my_grouped_mm(a, b, offs=offs)
-    da, db = torch.autograd.grad(c, (a, b), dc)
-    assert (c == 2 * width).all()
-    assert (da == 6 * width).all()
-    assert (db == 3 * width).all()
+@pytest.mark.parametrize('a_offset, b_offset', [(1, 0), (0, 1)])
+def test_misaligned_views(a_offset: int, b_offset: int) -> None:
+    """A 或 B 偏移一个 BF16 时，连续切片也必须触发对齐断言。"""
+    a = torch.empty(128 + a_offset, device='cuda', dtype=torch.bfloat16)[a_offset:].view(1, 128)
+    b = torch.empty(128 + b_offset, device='cuda', dtype=torch.bfloat16)[b_offset:].view(1, 128, 1)
+    offs = torch.tensor([1], device='cuda', dtype=torch.int32)
+    with pytest.raises(AssertionError, match='16-byte aligned'):
+        my_grouped_mm(a, b, offs=offs)
 
 
 def test_grid_y_limit() -> None:
