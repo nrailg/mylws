@@ -6,7 +6,7 @@ from statistics import median
 
 import deep_gemm
 import torch
-from bench_grouped_mm import DISTRIBUTIONS, _pad_rows
+from bench_grouped_mm import DISTRIBUTIONS, _pad_rows, expert_sizes
 from grouped_mm_cases import SHAPES, check, make_inputs
 
 from my_gemm.grouped_mm import _grouped_k
@@ -43,10 +43,7 @@ def _measure(runs: dict[str, Callable[[], torch.Tensor]], out_db: torch.Tensor) 
 
 
 def _benchmark(m: int, k: int, n: int, distribution: str) -> None:
-    sizes = [weight * (m // 32) for weight in DISTRIBUTIONS[distribution]]
-    if distribution == 'ragged':
-        shifts = [-17, 17, -11, 11, -29, 29, -5, 5]
-        sizes = [s + d for s, d in zip(sizes, shifts, strict=True)]
+    sizes = expert_sizes(m, distribution)
     a, out_db, dc, offs = make_inputs(m, k, n, sizes=sizes)
 
     # dB 不依赖 B，复用它的存储作为 DeepGEMM 的累加器。对齐开销不计时。
@@ -101,6 +98,7 @@ if __name__ == '__main__':
     )
     args = parser.parse_args()
     assert torch.cuda.get_device_capability() == (9, 0)
+    print('# distribution M K N current_ms persistent_ms deep_ms deep_core_ms')
     for distribution in args.distribution:
         torch.manual_seed(123)
         for m, k, n in SHAPES:

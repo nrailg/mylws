@@ -3,6 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from my_gemm import my_grouped_mm
+from my_gemm.grouped_mm import _grouped_k
 
 
 def _assert_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
@@ -103,6 +104,10 @@ def test_grouped_mm_ragged_large_features(large_group: int) -> None:
     c = my_grouped_mm(a, b, offs=offs)
     dc = torch.randn_like(c)
     da, db = torch.autograd.grad(c, (a, b), dc)
+    if torch.cuda.get_device_capability(a.device) == (9, 0):
+        # 同一个 CTA 会跨过空组和不满 BM 的组，完整块的 barrier 仍需配对。
+        persistent_db = _grouped_k(a.detach(), dc, offs, persistent=True)
+        assert torch.equal(persistent_db.view(torch.int16), db.view(torch.int16))
 
     start = 0
     for i, size in enumerate(sizes):

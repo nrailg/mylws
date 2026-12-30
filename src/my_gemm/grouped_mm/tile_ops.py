@@ -6,7 +6,7 @@ import tilelang.language as T
 
 
 class BlockConfig(NamedTuple):
-    """bm、bn 为输出 tile 尺寸，bk 为每轮归约长度。use_tma 在编译期决定是否走 Hopper 路径。"""
+    """沿用 C = A @ B 的 M、K、N。group M 沿 K 归约，group K 沿 M 归约。"""
 
     bm: int
     bn: int
@@ -17,6 +17,11 @@ class BlockConfig(NamedTuple):
     @property
     def threads(self) -> int:
         return 128 if self.bm * self.bn <= 128 * 128 else 256
+
+    @property
+    def grouped_k_threads(self) -> int:
+        """dB 的输出 tile 为 BK × BN，只计计算线程。"""
+        return 128 if self.bk * self.bn <= 128 * 128 else 256
 
 
 @T.macro

@@ -2,7 +2,7 @@
 
 2026-12-29 · 单张 NVIDIA H20 · BF16 · 8 个 expert · 12 组 shape · 6 种 token 分布
 
-[交互对照表](h20-grouped-gemm.html) · [入口与两个 kernel](grouped_mm/__init__.py) · [Hopper 配置与调度](grouped_mm/hopper.py) · [共用 macro](grouped_mm/tile_ops.py) · [Benchmark](../../tests/my_gemm/bench_grouped_mm.py) · [接口与调度](../README.md#my_grouped_mm)
+[交互对照表](h20-grouped-gemm.html) · [Persistent group K](#persistent-group-k) · [入口与默认 kernel](grouped_mm/__init__.py) · [Hopper 配置与调度](grouped_mm/hopper.py) · [共用 macro](grouped_mm/tile_ops.py) · [Benchmark](../../tests/my_gemm/bench_grouped_mm.py) · [接口与调度](../README.md#my_grouped_mm)
 
 在浏览器中打开本地交互对照表，可按算子或分布查看原始耗时、相对 DeepGEMM 的有效吞吐量，以及两种实现各自相对均分的耗时变化。
 
@@ -187,3 +187,33 @@ PYTHONPATH=src python tests/my_gemm/bench_grouped_mm.py \
 2026-12-30 在同一 H20 环境中通过 17 项测试。对上述 12 组 shape 和 6 种分布，`C`、`dA`、`dB` 与重构前的 `ea4f1b9` 逐元素一致。
 
 对 `my_grouped_mm` 的 Fwd、单独求 `dA`、单独求 `dB` 和完整 backward 分别计时。预热 5 次后，用 CUDA Event 交替测两个版本，每版 8 轮、每轮 5 次，取每轮平均耗时的中位数。各项耗时比的几何平均变化均小于 0.01%，288 项中最大增幅约为 0.115%。逐项数据和脚本位于 `$MY_DFS/work/mylws/outputs/my_gemm/20261230-grouped-mm/`。
+
+## Persistent group K
+
+2026-12-30 · H20（78 SM）· 仅测 `dB = A.T @ dC`。实验入口为 `_grouped_k(a, dc, offs, persistent=True)`，`my_grouped_mm` 的 backward 仍用默认实现。
+
+[Hopper kernel](grouped_mm/hopper.py) 参考 [DeepGEMM 的静态调度](https://github.com/deepseek-ai/DeepGEMM/blob/5081f8513af57e61696de4f4f04b0e707ffb503e/deep_gemm/include/deep_gemm/scheduler/gemm.cuh#L186-L247)。把所有 expert 的 `K × N` 输出平铺成 tile，启动 78 个 CTA。CTA 0 依次算第 0、78、156 … 个 tile，每个 tile 在同一个 CTA 内归约完该 expert 的所有 M 行，无需跨 CTA 求和。producer 通过 TMA 预取完整的 BM 块，consumer 做 WGMMA 并处理尾块。两者独立推进，写回期间可以预取下一个 tile。
+
+仅在 `K=N=2K` 且平均每个 expert 超过 512 行时，persistent 将 BN 从 256 减至 128，每个 expert 的输出 tile 从 256 个增至 512 个。其余 shape 沿用默认 tile。
+
+**输出 tile 数接近，计算量仍有差异。** 例如 `M=32K, K=N=2K`、首组占一半时，按静态调度计算，每个 CTA 处理 52 或 53 个输出 tile，沿 M 累计计算 6464～6976 个 BM 块。
+
+在同一批输入上把 8 个 expert 整组反转，热点从首组移至末组，12 组 shape 的默认实现耗时增加 2.61%～9.34%，persistent 耗时变化为 −0.47%～+0.18%。还原 expert 顺序后，两种实现的结果均逐位一致。
+
+下表为 persistent 相对各基线的有效吞吐量，按 **基线耗时 / persistent 耗时** 等权取几何平均。大于 100% 表示 persistent 更快。DeepGEMM 两列分别包含和排除累加器清零。所有分布均使用上文的 12 组 shape，`ragged` 的 DeepGEMM 输入在计时前按 expert 补零到 128 行的倍数。
+
+| token 分布 | 对默认实现 | 对 DeepGEMM 含清零 | 对 DeepGEMM 不含清零 | 快于默认实现 |
+| --- | ---: | ---: | ---: | ---: |
+| 均分 | 103.14% | 103.33% | 99.63% | 12 / 12 |
+| 最大组 25% | 99.80% | 103.72% | 100.10% | 5 / 12 |
+| 首组 50% | 98.32% | 105.22% | 101.63% | 1 / 12 |
+| 末组 50% | 103.75% | 105.20% | 101.62% | 12 / 12 |
+| 首组 50%，两组为空 | 97.82% | 104.62% | 101.03% | 1 / 12 |
+| 未对齐尾块 | 99.90% | 106.35% | 102.93% | 5 / 12 |
+| **全部** | **100.43%** | **104.74%** | **101.15%** | **36 / 72** |
+
+[复测脚本](../../tests/my_gemm/bench_persistent_k.py) 沿用上文环境和 CUDA Event 计时方式，每轮交替变换四种调用的先后顺序。独立运行三次，对每个 case 的各项耗时分别取中位数。全部 72 组的 persistent 输出与默认实现逐位一致，默认实现和 DeepGEMM 均通过逐 expert 的 PyTorch 对照。原始记录与 `group-k.csv` 位于 `$MY_DFS/work/mylws/outputs/my_gemm/20261230-persistent-k/`。
+
+```bash
+PYTHONPATH=src python tests/my_gemm/bench_persistent_k.py
+```
