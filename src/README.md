@@ -101,7 +101,7 @@ Qwen3.8-Flash-Next 的 expert 权重 `W` 按 `[E, N, K]` 存储，使用前取 `
 
 JIT 按 expert 数和特征宽度编译，M 在运行时传入。`A`、`B` 和 `dC` 即使连续，也可能因切片偏移导致首地址未对齐。算子会在需要时复制到 16 字节对齐的连续存储，已对齐的连续输入直接复用。
 
-SM90 上的常用宽度可以使用 TMA 和 warp specialization。[`BlockConfig.use_tma`](my_gemm/grouped_mm/tiles.py) 在编译时确定，group K 主循环无需在运行时判断设备。
+SM90 上的常用宽度可以使用 TMA 和 warp specialization。[`BlockConfig.use_tma`](my_gemm/grouped_mm/tile_ops.py) 在编译时确定，group K 主循环无需在运行时判断设备。
 
 - group M 每个 CTA 只算一个输出 tile。CTA 扫描 `offs`，扣除前面各组尾块的虚拟 padding，找到实际起始行。完整 tile 通过 shared memory 写回，尾块只写当前 expert 的行。expert 数超过 64 或 `grid.y` 超过 65535 时，改用按 expert 分配 CTA 的通用路径。通用路径要求 `ceil(M / (128 × E)) <= 65535`。
 - group K 把组内完整的归约块放进流水线。余下的行单独加载、补零，避免读入下一个 expert。通用路径在每个归约块内做边界检查。

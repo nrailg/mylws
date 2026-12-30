@@ -7,7 +7,7 @@ import torch
 from grouped_mm_cases import SHAPES, check, make_inputs, ref_c, ref_da, ref_db
 
 from my_gemm.grouped_mm import grouped_k_kernel, grouped_m_kernel
-from my_gemm.grouped_mm.tiles import BlockConfig
+from my_gemm.grouped_mm.tile_ops import BlockConfig
 
 # 为各阶段输入和输出 tile 预留 shared memory。
 CONFIGS = [

@@ -8,7 +8,7 @@ import torch
 from torch.autograd.function import FunctionCtx, once_differentiable
 
 from . import hopper
-from .tiles import BlockConfig, compute_tile, copy_rows, store_tile
+from .tile_ops import BlockConfig, compute_tile, copy_rows, store_tile
 
 # TileLang grouped GEMM 示例，版权及 MIT 许可见 ../LICENSE.tilelang。
 # https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py

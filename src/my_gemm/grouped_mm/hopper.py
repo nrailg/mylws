@@ -3,7 +3,7 @@
 import tilelang.language as T
 import torch
 
-from .tiles import BlockConfig, compute_tile, copy_rows
+from .tile_ops import BlockConfig, compute_tile, copy_rows
 
 # H20 离线 autotune 选出的配置，见 tests/my_gemm/autotune_grouped_mm.py。
 _TILE_M64 = BlockConfig(bm=64, bn=256, bk=32, num_stages=4, use_tma=True)

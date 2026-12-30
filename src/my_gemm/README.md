@@ -2,7 +2,7 @@
 
 2026-12-29 · 单张 NVIDIA H20 · BF16 · 8 个 expert · 12 组 shape · 6 种 token 分布
 
-[交互对照表](h20-grouped-gemm.html) · [入口与两个 kernel](grouped_mm/__init__.py) · [Hopper 配置与调度](grouped_mm/hopper.py) · [共用 macro](grouped_mm/tiles.py) · [Benchmark](../../tests/my_gemm/bench_grouped_mm.py) · [接口与调度](../README.md#my_grouped_mm)
+[交互对照表](h20-grouped-gemm.html) · [入口与两个 kernel](grouped_mm/__init__.py) · [Hopper 配置与调度](grouped_mm/hopper.py) · [共用 macro](grouped_mm/tile_ops.py) · [Benchmark](../../tests/my_gemm/bench_grouped_mm.py) · [接口与调度](../README.md#my_grouped_mm)
 
 在浏览器中打开本地交互对照表，可按算子或分布查看原始耗时、相对 DeepGEMM 的有效吞吐量，以及两种实现各自相对均分的耗时变化。
 
