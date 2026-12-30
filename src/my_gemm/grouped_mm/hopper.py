@@ -38,14 +38,19 @@ def grouped_m(a, b, offs, c, transpose_b, config):
     M, N = c.shape
     E = offs.shape[0]
     BM, BN = config.bm, config.bn
+
     # 每个 expert 边界最多多出一个 M tile。每个 CTA 只算一个 tile，
     # 让 TileLang 对最内层的 K 循环做 warp specialization。
     grid_y = T.ceildiv(M, BM) + E - 1
     with T.Kernel(N // BN, grid_y, threads=config.threads) as (bx, by):
         expert = T.alloc_var(T.int32, init=0)
         row = T.alloc_var(T.int32, init=by * BM)
-        # 逐个去掉前面 expert 的尾块 padding，得到实际起始行。
-        # 例如 BM=64 且首组有 65 行，第二组的首个 tile 从虚拟行 128 回退到 65。
+
+        # by * BM 按每个 tile 占满 BM 行计算起点，包含各 expert 尾块的虚拟 padding。
+        # 每跨过一个 expert 边界 offs[i]，就减去该 expert 的 padding 行数，
+        # 即 (row - offs[i]) % BM，让后续 tile 从 offs[i] 开始每 BM 行分一块。
+        # 例如 BM=64、offs[0]=65 时，首个 expert 的尾块只用 1 行，
+        # 后续 tile 的起点都要减去 63 行，128、192 分别变为 65、129。
         for i in T.serial(E - 1):
             if row >= offs[i]:
                 row -= (row - offs[i]) % BM
