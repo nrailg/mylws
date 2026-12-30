@@ -132,7 +132,8 @@ def persistent_grouped_k(a, dc, offs, config: BlockConfig, num_sms: int):
                 for m_tile in T.serial(num_m_tiles):
                     stage = step % stages
                     phase = step // stages % 2
-                    T.mbarrier_wait_parity(free[stage], phase ^ 1)
+                    # 等上一轮读完。第一轮时槽位初始为空，可直接写入。
+                    T.barrier_wait(free[stage], phase ^ 1)
                     offset = start + m_tile * BM
                     T.tma_copy(
                         a[offset : offset + BM, row : row + BK],
@@ -157,7 +158,7 @@ def persistent_grouped_k(a, dc, offs, config: BlockConfig, num_sms: int):
                 for _ in T.serial(num_m_tiles):
                     stage = step % stages
                     phase = step // stages % 2
-                    T.mbarrier_wait_parity(ready[stage], phase)
+                    T.barrier_wait(ready[stage], phase)
                     T.gemm(a_sh[stage, :, :], dc_sh[stage, :, :], acc_frag, transpose_A=True)
                     T.barrier_arrive(free[stage])
                     step += 1
