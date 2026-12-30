@@ -10,10 +10,6 @@ from torch.autograd.function import FunctionCtx, once_differentiable
 from . import hopper
 from .tile_ops import BlockConfig, compute_tile, copy_rows, store_tile
 
-# TileLang grouped GEMM 示例，版权及 MIT 许可见 ../LICENSE.tilelang。
-# https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py
-
-
 _GENERIC_PASSES = {'tl.disable_warp_specialized': True}
 # TileLang 0.1.12 在传入 autotune 候选前先生成 TIR，两个 kernel 都用通用配置作为默认值。
 _GROUPED_M_N128 = BlockConfig(bm=128, bn=128, bk=64, num_stages=2)
@@ -47,9 +43,9 @@ def grouped_m_kernel(a, b, offs, transpose_b: bool, config: BlockConfig = _GROUP
         end = offs[expert]
         col = b_x * BN
         # 每个 expert 按平均 token 数分 CTA，再沿 M 处理分给该 CTA 的其余 tile。
-        tiles = T.max(0, T.ceildiv(end - start - b_y * BM, grid_y * BM))
-        for tile in T.serial(tiles):
-            row = start + (b_y + tile * grid_y) * BM
+        num_m_tiles = T.max(0, T.ceildiv(end - start - b_y * BM, grid_y * BM))
+        for m_tile_i in T.serial(num_m_tiles):
+            row = start + (b_y + m_tile_i * grid_y) * BM
             compute_tile(a, b, c, expert, row, end, col, config, transpose_b)
 
     return c
@@ -79,9 +75,9 @@ def grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K):
         row, col = bx * BM, by * BN
         T.clear(acc)
         # TMA 只搬完整的归约块，通用路径逐块检查 expert 边界。
-        tiles = size // BK if use_tma else T.ceildiv(size, BK)
-        for k in T.Pipelined(tiles, num_stages=num_stages):
-            offset = start + k * BK
+        num_m_tiles = size // BK if use_tma else T.ceildiv(size, BK)
+        for m_tile_i in T.Pipelined(num_m_tiles, num_stages=num_stages):
+            offset = start + m_tile_i * BK
             if use_tma:
                 T.copy(a[offset, row], a_shared)
                 T.copy(dc[offset, col], dc_shared)
@@ -91,7 +87,7 @@ def grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K):
             T.gemm(a_shared, dc_shared, acc, transpose_A=True)
 
         if use_tma and size % BK != 0:
-            tail = start + tiles * BK
+            tail = start + num_m_tiles * BK
             hopper.grouped_k_tail(a, dc, acc, tail, end, row, col, BK)
         store_tile(acc, db, (expert, row, col), use_tma)
 

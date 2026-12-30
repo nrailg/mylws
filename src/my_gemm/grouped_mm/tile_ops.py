@@ -39,8 +39,8 @@ def compute_tile(a, b, c, expert, row, end, col, config, transpose_b):
     b_shared = T.alloc_shared((BN, BK) if transpose_b else (BK, BN), T.bfloat16)
     acc = T.alloc_fragment((BM, BN), T.float32)
     T.clear(acc)
-    for k in T.Pipelined(T.ceildiv(K, BK), num_stages=num_stages):
-        offset = k * BK
+    for k_tile_i in T.Pipelined(T.ceildiv(K, BK), num_stages=num_stages):
+        offset = k_tile_i * BK
         b_index = (expert, col, offset) if transpose_b else (expert, offset, col)
         T.copy(a[row, offset], a_shared, disable_tma=not use_tma)
         T.copy(b[b_index], b_shared, disable_tma=not use_tma)
