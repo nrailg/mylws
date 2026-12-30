@@ -55,12 +55,18 @@ def _pad_rows(x: torch.Tensor, sizes: list[int], aligned: list[int]) -> torch.Te
     return padded
 
 
-def _benchmark(m: int, k: int, n: int, distribution: str) -> None:
+def expert_sizes(m: int, distribution: str) -> list[int]:
+    """两个 benchmark 共用相同的分组边界。"""
     sizes = [weight * (m // 32) for weight in DISTRIBUTIONS[distribution]]
     if distribution == 'ragged':
         # 相邻 expert 之间移动少量行，保持总 M 不变。
         shifts = [-17, 17, -11, 11, -29, 29, -5, 5]
         sizes = [s + d for s, d in zip(sizes, shifts, strict=True)]
+    return sizes
+
+
+def _benchmark(m: int, k: int, n: int, distribution: str) -> None:
+    sizes = expert_sizes(m, distribution)
     a, b, dc, offs = make_inputs(m, k, n, sizes=sizes)
     a_parts = a.split(sizes)
     dc_parts = dc.split(sizes)

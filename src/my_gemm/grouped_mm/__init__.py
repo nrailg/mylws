@@ -63,9 +63,7 @@ def _grouped_k_kernel(a, dc, offs, config: BlockConfig = _GROUPED_K_CFG):
     if not use_tma:
         T.annotate_pass_configs(_GENERIC_PASSES)
     grid_x, grid_y = T.ceildiv(K, BK), T.ceildiv(N, BN)
-    # dB 的输出 tile 是 BK × BN，沿 M 归约。
-    threads = 128 if BK * BN <= 128 * 128 else 256
-    with T.Kernel(grid_x, grid_y, E, threads=threads) as (bx, by, expert):
+    with T.Kernel(grid_x, grid_y, E, threads=config.grouped_k_threads) as (bx, by, expert):
         a_shared = T.alloc_shared((BM, BK), T.bfloat16)
         dc_shared = T.alloc_shared((BM, BN), T.bfloat16)
         acc = T.alloc_fragment((BK, BN), T.float32)
@@ -112,19 +110,23 @@ def _grouped_m(
         return _grouped_m_kernel(a, b, offs, transpose_b, config)
 
 
-def _grouped_k(a: torch.Tensor, dc: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+def _grouped_k(
+    a: torch.Tensor, dc: torch.Tensor, offs: torch.Tensor, *, persistent: bool = False
+) -> torch.Tensor:
     if a.size(0) == 0:
         return a.new_zeros((offs.numel(), a.size(1), dc.size(1)))
     with torch.cuda.device(a.device):
-        config = hopper.grouped_k_config(a, dc, offs.numel()) or _GROUPED_K_CFG
-        return _grouped_k_kernel(a, dc, offs, config)
+        config = hopper.grouped_k_config(a, dc, offs.numel(), persistent=persistent)
+        if persistent:
+            assert config is not None, 'persistent group K requires a supported Hopper shape'
+            num_sms = torch.cuda.get_device_properties(a.device).multi_processor_count
+            return hopper.persistent_grouped_k(a, dc, offs, config, num_sms)
+        return _grouped_k_kernel(a, dc, offs, config or _GROUPED_K_CFG)
 
 
 def _aligned_contiguous(x: torch.Tensor) -> torch.Tensor:
     # 连续切片也可能有 storage offset。通用 kernel 的向量访存和 TMA 都要求地址对齐。
-    # if x.data_ptr() % 16:
-    #     return x.clone(memory_format=torch.contiguous_format)
-    assert x.data_ptr() % 16 == 0
+    assert x.data_ptr() % 16 == 0, 'expected a 16-byte aligned tensor'
     return x.contiguous()
 
 

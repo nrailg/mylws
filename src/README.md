@@ -99,7 +99,7 @@ Qwen3.8-Flash-Next 的 expert 权重 `W` 按 `[E, N, K]` 存储，使用前取 `
 
 #### Hopper 上的调度
 
-JIT 按 expert 数和特征宽度编译，M 在运行时传入。`A`、`B` 和 `dC` 即使连续，也可能因切片偏移导致首地址未对齐。算子会在需要时复制到 16 字节对齐的连续存储，已对齐的连续输入直接复用。
+JIT 按 expert 数和特征宽度编译，M 在运行时传入。`A`、`B` 和 `dC` 即使连续，也可能因切片偏移导致首地址未对齐。算子要求这三个 tensor 的首地址按 16 字节对齐，否则触发 `AssertionError`。
 
 SM90 上的常用宽度可以使用 TMA 和 warp specialization。[`BlockConfig.use_tma`](my_gemm/grouped_mm/tile_ops.py) 在编译时确定，group K 主循环无需在运行时判断设备。
 

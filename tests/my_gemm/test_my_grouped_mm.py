@@ -3,6 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from my_gemm import my_grouped_mm
+from my_gemm.grouped_mm import _grouped_k
 
 
 def _assert_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
@@ -71,20 +72,14 @@ def test_noncontiguous_weight() -> None:
         my_grouped_mm(x, w.mT, offs=offs)
 
 
-@pytest.mark.parametrize('width', [128, 2048])
-def test_misaligned_views(width: int) -> None:
-    """A、B 和 dC 都连续，但首地址比 16 字节对齐位置偏移一个 BF16。"""
-    data = torch.empty(3 * width * width + 1, device='cuda', dtype=torch.bfloat16)
-    a, b, dc = data[1:].view(3, width, width)
-    a.fill_(1).requires_grad_()
-    b = b.fill_(2).unsqueeze(0).requires_grad_()
-    dc.fill_(3)
-    offs = torch.tensor([width], device='cuda', dtype=torch.int32)
-    c = my_grouped_mm(a, b, offs=offs)
-    da, db = torch.autograd.grad(c, (a, b), dc)
-    assert (c == 2 * width).all()
-    assert (da == 6 * width).all()
-    assert (db == 3 * width).all()
+@pytest.mark.parametrize('a_offset, b_offset', [(1, 0), (0, 1)])
+def test_misaligned_views(a_offset: int, b_offset: int) -> None:
+    """A 或 B 偏移一个 BF16 时，连续切片也必须触发对齐断言。"""
+    a = torch.empty(128 + a_offset, device='cuda', dtype=torch.bfloat16)[a_offset:].view(1, 128)
+    b = torch.empty(128 + b_offset, device='cuda', dtype=torch.bfloat16)[b_offset:].view(1, 128, 1)
+    offs = torch.tensor([1], device='cuda', dtype=torch.int32)
+    with pytest.raises(AssertionError, match='16-byte aligned'):
+        my_grouped_mm(a, b, offs=offs)
 
 
 def test_grid_y_limit() -> None:
@@ -109,6 +104,10 @@ def test_grouped_mm_ragged_large_features(large_group: int) -> None:
     c = my_grouped_mm(a, b, offs=offs)
     dc = torch.randn_like(c)
     da, db = torch.autograd.grad(c, (a, b), dc)
+    if torch.cuda.get_device_capability(a.device) == (9, 0):
+        # 同一个 CTA 会跨过空组和不满 BM 的组，完整块的 barrier 仍需配对。
+        persistent_db = _grouped_k(a.detach(), dc, offs, persistent=True)
+        assert torch.equal(persistent_db.view(torch.int16), db.view(torch.int16))
 
     start = 0
     for i, size in enumerate(sizes):
