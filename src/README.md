@@ -76,33 +76,49 @@ TileLang NN kernel 用 `T.dynamic` 声明 `M`、`N`、`K`，不同形状复用�
 
 ### my_grouped_mm
 
-`my_grouped_mm(mat_a, mat_b, *, offs)` 接受按 expert 排列的输入 `[T, D_i]` 和连续的右操作数 `[E, D_i, D_o]`。对 expert `g` 的 token 行 `s:e`，forward 计算 `mat_a[s:e] @ mat_b[g]`，输出形状为 `[T, D_o]`。输入与输出均为 CUDA BF16，kernel 使用 FP32 累加，支持一阶 autograd。TileLang 用 `T.empty` 分配输出。[PyTorch grouped_mm 接口](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.grouped_mm.html) · [TileLang grouped GEMM 示例](https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py)
+按 `C = A @ B` 记。输入 `A[M, K]` 按 expert 排列，权重 `B[E, K, N]` 连续，输出为 `C[M, N]`。M 是所有 expert 的 token 行数之和，K 和 N 分别是输入和输出宽度。输入与输出均为 CUDA BF16，kernel 使用 FP32 累加，支持一阶 autograd。[PyTorch grouped_mm 接口](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.grouped_mm.html) · [TileLang grouped GEMM 示例](https://github.com/tile-ai/tilelang/blob/3f01780f093cc5f6691d106da287a0eeb8e51ad3/examples/grouped_gemm/example_grouped_gemm_bwd.py)
 
-`offs` 是同一设备上长度为 `E` 的连续 `int32` tensor，记录每组的累计结束位置。全部输入行都属于某个 expert，要求 `offs[-1] == T`。例如 `[2, 2, 6, 8]` 给 4 个 expert 分别分配 2、0、4、2 行。空组的权重梯度为零。
+`offs` 是同一设备上长度为 E 的连续 `int32` tensor，按非递减顺序记录每组的累计结束位置，最后一项为 M。例如 `[2, 2, 6, 8]` 对应 2、0、4、2 行。对 expert `g` 分到的行 `s:e`，计算如下。
 
-forward 和 `dX` 使用 `64 × 128` 的输出 tile。`grid.x` 对应 N tile，`grid.y` 对应 M tile，相邻 CTA 沿 N 复用同一块输入。`grid.y` 须小于等于 65535。forward 在 GPU 上从 `offs` 算出各 expert 的行数、起点和对齐后的起点，`dX` 复用这些 metadata。kernel 按对齐后的起点找到 M tile 所属的 expert。JIT 按 expert 数和特征宽度编译，token 数在运行时传入。
+| 阶段 | 计算 | kernel |
+| --- | --- | --- |
+| Fwd | `C[s:e] = A[s:e] @ B[g]` | group M |
+| backward | `dA[s:e] = dC[s:e] @ B[g].T` | group M |
+| backward | `dB[g] = A[s:e].T @ dC[s:e]` | group K |
 
-Qwen3.8-Flash-Next 的 expert 权重 `W` 按 `[E, D_o, D_i]` 存储。`gate_up_proj` 为 `[512, 1280, 2560]`，`down_proj` 为 `[512, 2560, 640]`。[模型定义](../archived/model/qwen4_exp/modeling_qwen4_exp.py#L1023-L1036) · [Checkpoint 配置](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/config.json)
-
-backward 用 `T.gemm` 的 `transpose_B=True` 计算每个 expert 的 `dX = dY @ B.T`。权重梯度 kernel 用 `64 × 128` 的输出 tile 计算 `dB = X.T @ dY`，在每个 expert 的 token 归约尾块补零。
+group M 和 group K 按本次矩阵乘法的分组维度命名。计算 `dB` 时，原来 M 维上的 token 成了归约维度，每组产生一块权重梯度。空组的权重梯度为零。
 
 ```python
 from my_gemm import my_grouped_mm
 
-B = W.mT.contiguous()  # [E, D_i, D_o]
-y = my_grouped_mm(x, B, offs=offs)  # [T, D_o]
-y.backward(dy)  # x.grad [T, D_i]，W.grad [E, D_o, D_i]
+C = my_grouped_mm(A, B, offs=offs)
+C.backward(dC)  # A.grad 为 dA，B.grad 为 dB（A 和 B 均为需要梯度的叶子 tensor）
 ```
+
+Qwen3.8-Flash-Next 的 expert 权重 `W` 按 `[E, N, K]` 存储，使用前取 `B = W.mT.contiguous()`。`gate_up_proj` 为 `[512, 1280, 2560]`，`down_proj` 为 `[512, 2560, 640]`。[模型定义](../archived/model/qwen4_exp/modeling_qwen4_exp.py#L1023-L1036) · [Checkpoint 配置](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/config.json)
+
+#### Hopper 上的调度
+
+JIT 按 expert 数和特征宽度编译，M 在运行时传入。`A`、`B` 和 `dC` 即使连续，也可能因切片偏移导致首地址未对齐。算子会在需要时复制到 16 字节对齐的连续存储，已对齐的连续输入直接复用。
+
+SM90 上的常用宽度可以使用 TMA 和 warp specialization。[`BlockConfig.use_tma`](my_gemm/grouped_mm/tile_ops.py) 在编译时确定，group K 主循环无需在运行时判断设备。
+
+- group M 每个 CTA 只算一个输出 tile。CTA 扫描 `offs`，扣除前面各组尾块的虚拟 padding，找到实际起始行。完整 tile 通过 shared memory 写回，尾块只写当前 expert 的行。expert 数超过 64 或 `grid.y` 超过 65535 时，改用按 expert 分配 CTA 的通用路径。通用路径要求 `ceil(M / (128 × E)) <= 65535`。
+- group K 把组内完整的归约块放进流水线。余下的行单独加载、补零，避免读入下一个 expert。通用路径在每个归约块内做边界检查。
 
 ### 验证
 
-依赖 Python 3.12、PyTorch、TileLang 和 CUDA GPU。测试额外使用 pytest，在仓库根目录运行以下命令。
+在仓库根目录运行。测试依赖 PyTorch、TileLang、pytest 和 CUDA GPU。离线 autotune 和性能对比使用 SM90，其中性能对比还依赖 DeepGEMM。
 
 ```bash
 PYTHONPATH=src python -m pytest -q tests/my_gemm
+PYTHONPATH=src python tests/my_gemm/autotune_grouped_mm.py
+PYTHONPATH=src python tests/my_gemm/bench_grouped_mm.py
 ```
 
-2026-12-01 在单张 RTX PRO 5000 Blackwell（SM120）上使用 PyTorch `2.14.1+cu130`、TileLang `0.1.12` 通过全部 11 项测试。分组用例用逐 expert 的 CPU FP32 Linear 核对输出、`dX` 和 `dW`，覆盖空组、N tile 的尾块、权重连续性断言和 `grid.y` 的 65535 上限。日志位于 `$MY_DFS/work/mylws/outputs/my_gemm/20261201-fixed-grid.5fg258/pytest.log`。
+[离线 autotune](../tests/my_gemm/autotune_grouped_mm.py) 为每组 shape 的每个算子搜索 15 组 `(BM, BN, BK, num_stages)`。正常调用直接使用 [H20 上选好的配置](my_gemm/grouped_mm/hopper.py)，无需调优缓存。Hopper 上，group M 默认用 `(64, 256, 32, 4)`，group K 默认用 `(32, 256, 64, 4)`。每个 expert 平均不超过 512 行时，group K 把 BK 调到 128，输出宽度至少为 4096 的 group M 把 BM 调到 128。
+
+[H20 性能对照表与复测方法](my_gemm/README.md) 覆盖 12 组 shape 和 6 种 token 分布，包含 Fwd、`dA`、`dB` 和完整 backward 的耗时。
 
 ## myfa
 

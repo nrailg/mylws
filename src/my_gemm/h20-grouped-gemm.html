@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>H20 · Grouped GEMM 性能对照</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --foreground: CanvasText;
+    --muted-foreground: color-mix(in srgb, CanvasText 72%, Canvas);
+    --rule: color-mix(in srgb, CanvasText 18%, Canvas);
+    --green: light-dark(#11845c, #54da9e);
+    --orange: light-dark(#d77412, #ffb765);
+  }
+  * {box-sizing: border-box}
+  body {max-width: 1000px; margin: auto; padding: clamp(14px, 3.5vw, 40px); font: 14px/1.55 system-ui, sans-serif; color: CanvasText; background: Canvas}
+  h2 {font-size: 1.5rem; margin: 0 0 4px}
+  .text-small {font-size: 13px}
+  .text-muted {color: var(--muted-foreground)}
+  .viz-controls {display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,280px),1fr)); gap: 12px}
+  .form-label {display: grid; gap: 5px; min-width: 0; font-weight: 500}
+  select {width: 100%; min-width: 0; padding: 8px; min-height: 44px; font: inherit; color: CanvasText; background: Canvas; border: 1px solid var(--rule); border-radius: 7px}
+  .viz-row {display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px}
+  .table-responsive {overflow-x: auto}
+  table {width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums}
+  th, td {padding: 7px 10px; border-bottom: 1px solid var(--rule); text-align: left}
+  th {font-weight: 600}
+  .text-end {text-align: right}
+  .text-nowrap {white-space: nowrap}
+  tfoot {border-top: 2px solid var(--rule)}
+</style>
+</head>
+<body>
+<div id="h20-gg-1229">
+  <style>
+    #h20-gg-1229 {display:grid;gap:12px;min-width:0}
+    #h20-gg-1229 .gg-group {background:color-mix(in srgb,var(--foreground) 5%,transparent);font-weight:500}
+    #h20-gg-1229 .gg-group span {display:inline-block;margin-right:1em}
+    #h20-gg-1229 .gg-other {color:var(--muted-foreground)}
+    #h20-gg-1229 .gg-faster {background:color-mix(in srgb,var(--green) 12%,transparent)}
+    #h20-gg-1229 .gg-slower {background:color-mix(in srgb,var(--orange) 14%,transparent)}
+    #h20-gg-1229 .gg-key {display:inline-flex;align-items:center;gap:5px}
+    #h20-gg-1229 .gg-dot {width:9px;height:9px;border-radius:3px;display:inline-block}
+    #h20-gg-1229 .gg-cell {font-variant-numeric:tabular-nums;white-space:nowrap}
+    #h20-gg-1229 .gg-size {font-size:var(--font-size-sm,12px)}
+    #h20-gg-1229 .gg-result {min-width:0}
+    #h20-gg-1229 .gg-summary {font-weight:500}
+  </style>
+  <div>
+    <h2>H20 · Grouped GEMM</h2>
+    <div class="text-small text-muted">BF16 · 8 experts · 12 组 M × K × N · 2026-12-29</div>
+  </div>
+  <div class="viz-controls">
+    <label class="form-label">Expert 分布或算子
+      <select class="form-select" id="gg-view">
+        <optgroup label="按分布看各算子">
+          <option value="uniform" selected>均分 · 每组 12.5%</option>
+          <option value="skewed">不均匀 · 最大组 25%</option>
+          <option value="heavy">首组 50%</option>
+          <option value="heavy_last">末组 50%</option>
+          <option value="empty">首组 50% · 2 个空组</option>
+          <option value="ragged">不均匀 · 未对齐尾块</option>
+        </optgroup>
+        <optgroup label="按算子比较六种分布">
+          <option value="C">全部分布 · Fwd</option>
+          <option value="dA">全部分布 · dA</option>
+          <option value="dB">全部分布 · dB</option>
+          <option value="dB_core">全部分布 · dB_core</option>
+          <option value="backward">全部分布 · backward</option>
+        </optgroup>
+      </select>
+    </label>
+    <label class="form-label">对比指标
+      <select class="form-select" id="gg-unit">
+        <option value="ratio">有效吞吐量 · DeepGEMM = 100%</option>
+        <option value="times">耗时 · my_gemm / DeepGEMM (ms)</option>
+        <option value="mine">my_gemm 耗时相对均分变化</option>
+        <option value="theirs">DeepGEMM 耗时相对均分变化</option>
+      </select>
+    </label>
+  </div>
+  <div id="gg-caption" class="viz-row text-small"></div>
+  <div class="gg-result" aria-live="polite">
+    <div class="table-responsive">
+      <table class="table table-sm tabular-nums" aria-label="各组矩阵的耗时及吞吐量">
+        <thead id="gg-head"></thead>
+        <tbody id="gg-body"></tbody>
+        <tfoot id="gg-foot"></tfoot>
+      </table>
+    </div>
+  </div>
+  <div class="text-small text-muted" id="gg-note"></div>
+  <div class="text-small text-muted">dB 含 DeepGEMM 清零，dB_core 排除清零。backward 比较 my_gemm 的 autograd.grad 和 DeepGEMM 的两次梯度调用。均不含 JIT、打包和裁剪。</div>
+  <script type="application/json" id="gg-input">[
+    {"name":"uniform","m":4096,"k":2048,"n":2048,"sizes":[512,512,512,512,512,512,512,512],"padm":4096,"C":[0.2924,0.3069],"dA":[0.2923,0.2889],"dB":[0.3078,0.3021],"dB_core":[0.3072,0.2795],"backward":[0.5975,0.588]},
+    {"name":"uniform","m":4096,"k":2048,"n":4096,"sizes":[512,512,512,512,512,512,512,512],"padm":4096,"C":[0.5569,0.5295],"dA":[0.5496,0.564],"dB":[0.5818,0.5734],"dB_core":[0.5816,0.5318],"backward":[1.1315,1.136]},
+    {"name":"uniform","m":4096,"k":4096,"n":2048,"sizes":[512,512,512,512,512,512,512,512],"padm":4096,"C":[0.5513,0.6004],"dA":[0.5569,0.5295],"dB":[0.5808,0.5737],"dB_core":[0.5814,0.5315],"backward":[1.1383,1.1005]},
+    {"name":"uniform","m":4096,"k":4096,"n":4096,"sizes":[512,512,512,512,512,512,512,512],"padm":4096,"C":[1.0715,1.0448],"dA":[1.0716,1.0442],"dB":[1.131,1.1157],"dB_core":[1.1304,1.0349],"backward":[2.2017,2.1577]},
+    {"name":"uniform","m":16384,"k":2048,"n":2048,"sizes":[2048,2048,2048,2048,2048,2048,2048,2048],"padm":16384,"C":[1.0622,1.0505],"dA":[1.0624,1.0503],"dB":[1.0517,1.0737],"dB_core":[1.0519,1.0512],"backward":[2.1163,2.1212]},
+    {"name":"uniform","m":16384,"k":2048,"n":4096,"sizes":[2048,2048,2048,2048,2048,2048,2048,2048],"padm":16384,"C":[2.0643,2.0154],"dA":[2.0567,2.0801],"dB":[2.0558,2.0615],"dB_core":[2.0559,2.0199],"backward":[4.1183,4.1393]},
+    {"name":"uniform","m":16384,"k":4096,"n":2048,"sizes":[2048,2048,2048,2048,2048,2048,2048,2048],"padm":16384,"C":[2.0553,2.0803],"dA":[2.0672,2.0161],"dB":[2.0533,2.0621],"dB_core":[2.0531,2.0196],"backward":[4.1278,4.0746]},
+    {"name":"uniform","m":16384,"k":4096,"n":4096,"sizes":[2048,2048,2048,2048,2048,2048,2048,2048],"padm":16384,"C":[4.0232,3.999],"dA":[4.0254,4.0003],"dB":[4.0769,4.0359],"dB_core":[4.0788,3.9547],"backward":[8.1194,8.0342]},
+    {"name":"uniform","m":32768,"k":2048,"n":2048,"sizes":[4096,4096,4096,4096,4096,4096,4096,4096],"padm":32768,"C":[2.0697,2.0216],"dA":[2.0811,2.0196],"dB":[2.0449,2.1088],"dB_core":[2.0435,2.0798],"backward":[4.1236,4.1111]},
+    {"name":"uniform","m":32768,"k":2048,"n":4096,"sizes":[4096,4096,4096,4096,4096,4096,4096,4096],"padm":32768,"C":[4.0732,3.9421],"dA":[4.0107,3.9981],"dB":[3.9992,4.0416],"dB_core":[3.9988,4.0003],"backward":[8.017,8.0367]},
+    {"name":"uniform","m":32768,"k":4096,"n":2048,"sizes":[4096,4096,4096,4096,4096,4096,4096,4096],"padm":32768,"C":[4.0097,3.9976],"dA":[4.0813,3.9405],"dB":[4.0052,4.0426],"dB_core":[4.0054,4.0002],"backward":[8.0955,7.9798]},
+    {"name":"uniform","m":32768,"k":4096,"n":4096,"sizes":[4096,4096,4096,4096,4096,4096,4096,4096],"padm":32768,"C":[8.0154,7.8317],"dA":[8.0214,7.8347],"dB":[7.9913,7.9238],"dB_core":[7.991,7.8426],"backward":[16.0211,15.7565]},
+    {"name":"skewed","m":4096,"k":2048,"n":2048,"sizes":[1024,256,640,384,512,128,768,384],"padm":4096,"C":[0.2987,0.3059],"dA":[0.2901,0.2877],"dB":[0.2955,0.3091],"dB_core":[0.2954,0.2864],"backward":[0.5826,0.5945]},
+    {"name":"skewed","m":4096,"k":2048,"n":4096,"sizes":[1024,256,640,384,512,128,768,384],"padm":4096,"C":[0.5557,0.5294],"dA":[0.5483,0.5637],"dB":[0.5722,0.5826],"dB_core":[0.5725,0.5409],"backward":[1.119,1.1447]},
+    {"name":"skewed","m":4096,"k":4096,"n":2048,"sizes":[1024,256,640,384,512,128,768,384],"padm":4096,"C":[0.5488,0.6004],"dA":[0.5561,0.5293],"dB":[0.5698,0.5829],"dB_core":[0.5697,0.5405],"backward":[1.1249,1.1099]},
+    {"name":"skewed","m":4096,"k":4096,"n":4096,"sizes":[1024,256,640,384,512,128,768,384],"padm":4096,"C":[1.0708,1.0444],"dA":[1.0703,1.0441],"dB":[1.1234,1.138],"dB_core":[1.1235,1.0566],"backward":[2.1952,2.1801]},
+    {"name":"skewed","m":16384,"k":2048,"n":2048,"sizes":[4096,1024,2560,1536,2048,512,3072,1536],"padm":16384,"C":[1.0594,1.0482],"dA":[1.0596,1.0483],"dB":[1.0287,1.1085],"dB_core":[1.0286,1.0861],"backward":[2.0882,2.1542]},
+    {"name":"skewed","m":16384,"k":2048,"n":4096,"sizes":[4096,1024,2560,1536,2048,512,3072,1536],"padm":16384,"C":[2.0618,2.0131],"dA":[2.0532,2.0773],"dB":[2.0411,2.1124],"dB_core":[2.0412,2.071],"backward":[4.0965,4.1877]},
+    {"name":"skewed","m":16384,"k":4096,"n":2048,"sizes":[4096,1024,2560,1536,2048,512,3072,1536],"padm":16384,"C":[2.0526,2.0777],"dA":[2.0625,2.0129],"dB":[2.0399,2.1133],"dB_core":[2.0396,2.0713],"backward":[4.1106,4.124]},
+    {"name":"skewed","m":16384,"k":4096,"n":4096,"sizes":[4096,1024,2560,1536,2048,512,3072,1536],"padm":16384,"C":[4.0201,3.998],"dA":[4.0192,3.9979],"dB":[4.0619,4.1409],"dB_core":[4.0618,4.0602],"backward":[8.0863,8.1371]},
+    {"name":"skewed","m":32768,"k":2048,"n":2048,"sizes":[8192,2048,5120,3072,4096,1024,6144,3072],"padm":32768,"C":[2.0619,2.0128],"dA":[2.0623,2.0131],"dB":[2.0017,2.1745],"dB_core":[2.0013,2.1521],"backward":[4.0695,4.1849]},
+    {"name":"skewed","m":32768,"k":2048,"n":4096,"sizes":[8192,2048,5120,3072,4096,1024,6144,3072],"padm":32768,"C":[4.0781,3.9428],"dA":[4.0114,3.9973],"dB":[3.9804,4.1503],"dB_core":[3.9808,4.1088],"backward":[7.9969,8.1468]},
+    {"name":"skewed","m":32768,"k":4096,"n":2048,"sizes":[8192,2048,5120,3072,4096,1024,6144,3072],"padm":32768,"C":[4.0109,3.997],"dA":[4.0755,3.9425],"dB":[3.9833,4.1512],"dB_core":[3.9854,4.1089],"backward":[8.0628,8.0906]},
+    {"name":"skewed","m":32768,"k":4096,"n":4096,"sizes":[8192,2048,5120,3072,4096,1024,6144,3072],"padm":32768,"C":[8.0171,7.8372],"dA":[8.0158,7.7882],"dB":[7.8913,8.0905],"dB_core":[7.8917,8.0099],"backward":[15.8547,15.8778]},
+    {"name":"heavy","m":4096,"k":2048,"n":2048,"sizes":[2048,512,384,384,256,256,128,128],"padm":4096,"C":[0.29,0.3043],"dA":[0.2898,0.2865],"dB":[0.2917,0.313],"dB_core":[0.292,0.2905],"backward":[0.5787,0.5967]},
+    {"name":"heavy","m":4096,"k":2048,"n":4096,"sizes":[2048,512,384,384,256,256,128,128],"padm":4096,"C":[0.5533,0.5268],"dA":[0.5453,0.5623],"dB":[0.5684,0.6043],"dB_core":[0.5666,0.5627],"backward":[1.1096,1.164]},
+    {"name":"heavy","m":4096,"k":4096,"n":2048,"sizes":[2048,512,384,384,256,256,128,128],"padm":4096,"C":[0.5474,0.5987],"dA":[0.5534,0.5268],"dB":[0.5648,0.6045],"dB_core":[0.5646,0.5624],"backward":[1.1162,1.129]},
+    {"name":"heavy","m":4096,"k":4096,"n":4096,"sizes":[2048,512,384,384,256,256,128,128],"padm":4096,"C":[1.0654,1.0383],"dA":[1.0649,1.0382],"dB":[1.1128,1.1326],"dB_core":[1.1136,1.0519],"backward":[2.1784,2.1696]},
+    {"name":"heavy","m":16384,"k":2048,"n":2048,"sizes":[8192,2048,1536,1536,1024,1024,512,512],"padm":16384,"C":[1.0531,1.0421],"dA":[1.054,1.0425],"dB":[1.0222,1.121],"dB_core":[1.022,1.0987],"backward":[2.0763,2.1604]},
+    {"name":"heavy","m":16384,"k":2048,"n":4096,"sizes":[8192,2048,1536,1536,1024,1024,512,512],"padm":16384,"C":[2.0472,2.0019],"dA":[2.0394,2.0647],"dB":[2.0237,2.1926],"dB_core":[2.0235,2.1509],"backward":[4.0651,4.2561]},
+    {"name":"heavy","m":16384,"k":4096,"n":2048,"sizes":[8192,2048,1536,1536,1024,1024,512,512],"padm":16384,"C":[2.0386,2.0642],"dA":[2.0476,2.0011],"dB":[2.0232,2.1934],"dB_core":[2.0232,2.1509],"backward":[4.0733,4.1921]},
+    {"name":"heavy","m":16384,"k":4096,"n":4096,"sizes":[8192,2048,1536,1536,1024,1024,512,512],"padm":16384,"C":[3.993,3.9727],"dA":[3.9885,3.9717],"dB":[4.0229,4.1194],"dB_core":[4.0229,4.0379],"backward":[8.0239,8.0897]},
+    {"name":"heavy","m":32768,"k":2048,"n":2048,"sizes":[16384,4096,3072,3072,2048,2048,1024,1024],"padm":32768,"C":[2.0488,2.0019],"dA":[2.0493,2.0011],"dB":[1.9868,2.1994],"dB_core":[1.9862,2.1771],"backward":[4.0374,4.198]},
+    {"name":"heavy","m":32768,"k":2048,"n":4096,"sizes":[16384,4096,3072,3072,2048,2048,1024,1024],"padm":32768,"C":[4.0468,3.9167],"dA":[3.9864,3.9733],"dB":[3.947,4.3144],"dB_core":[3.951,4.2702],"backward":[7.9426,8.2861]},
+    {"name":"heavy","m":32768,"k":4096,"n":2048,"sizes":[16384,4096,3072,3072,2048,2048,1024,1024],"padm":32768,"C":[3.9963,3.9731],"dA":[4.0595,3.9199],"dB":[3.9515,4.3129],"dB_core":[3.941,4.2676],"backward":[8.0054,8.2229]},
+    {"name":"heavy","m":32768,"k":4096,"n":4096,"sizes":[16384,4096,3072,3072,2048,2048,1024,1024],"padm":32768,"C":[7.9657,7.7803],"dA":[7.9754,7.7832],"dB":[7.8622,8.0926],"dB_core":[7.8639,8.0117],"backward":[15.8525,15.872]},
+    {"name":"heavy_last","m":4096,"k":2048,"n":2048,"sizes":[128,128,256,256,384,384,512,2048],"padm":4096,"C":[0.2893,0.304],"dA":[0.2895,0.2861],"dB":[0.3171,0.3114],"dB_core":[0.3172,0.2887],"backward":[0.6031,0.5959]},
+    {"name":"heavy_last","m":4096,"k":2048,"n":4096,"sizes":[128,128,256,256,384,384,512,2048],"padm":4096,"C":[0.5543,0.5269],"dA":[0.5454,0.5604],"dB":[0.6125,0.601],"dB_core":[0.6135,0.5614],"backward":[1.1582,1.1596]},
+    {"name":"heavy_last","m":4096,"k":4096,"n":2048,"sizes":[128,128,256,256,384,384,512,2048],"padm":4096,"C":[0.546,0.5974],"dA":[0.5545,0.5255],"dB":[0.6108,0.6017],"dB_core":[0.6106,0.5592],"backward":[1.1612,1.1243]},
+    {"name":"heavy_last","m":4096,"k":4096,"n":4096,"sizes":[128,128,256,256,384,384,512,2048],"padm":4096,"C":[1.0665,1.0368],"dA":[1.0669,1.0387],"dB":[1.1447,1.1268],"dB_core":[1.1447,1.0459],"backward":[2.2133,2.1617]},
+    {"name":"heavy_last","m":16384,"k":2048,"n":2048,"sizes":[512,512,1024,1024,1536,1536,2048,8192],"padm":16384,"C":[1.0524,1.0404],"dA":[1.052,1.0413],"dB":[1.1156,1.1179],"dB_core":[1.1132,1.0955],"backward":[2.1643,2.1558]},
+    {"name":"heavy_last","m":16384,"k":2048,"n":4096,"sizes":[512,512,1024,1024,1536,1536,2048,8192],"padm":16384,"C":[2.0498,1.9983],"dA":[2.0379,2.0637],"dB":[2.0855,2.1874],"dB_core":[2.0858,2.1454],"backward":[4.1248,4.2485]},
+    {"name":"heavy_last","m":16384,"k":4096,"n":2048,"sizes":[512,512,1024,1024,1536,1536,2048,8192],"padm":16384,"C":[2.0368,2.0623],"dA":[2.0452,2.0016],"dB":[2.0864,2.1883],"dB_core":[2.086,2.1464],"backward":[4.1327,4.1838]},
+    {"name":"heavy_last","m":16384,"k":4096,"n":4096,"sizes":[512,512,1024,1024,1536,1536,2048,8192],"padm":16384,"C":[3.9878,3.9681],"dA":[3.9881,3.9687],"dB":[4.1275,4.11],"dB_core":[4.1268,4.0299],"backward":[8.1255,8.0779]},
+    {"name":"heavy_last","m":32768,"k":2048,"n":2048,"sizes":[1024,1024,2048,2048,3072,3072,4096,16384],"padm":32768,"C":[2.0462,1.9976],"dA":[2.0452,1.9987],"dB":[2.1705,2.1948],"dB_core":[2.1709,2.1722],"backward":[4.2195,4.19]},
+    {"name":"heavy_last","m":32768,"k":2048,"n":4096,"sizes":[1024,1024,2048,2048,3072,3072,4096,16384],"padm":32768,"C":[4.0403,3.9131],"dA":[3.9807,3.9688],"dB":[4.0737,4.3032],"dB_core":[4.0739,4.2619],"backward":[8.0632,8.2708]},
+    {"name":"heavy_last","m":32768,"k":4096,"n":2048,"sizes":[1024,1024,2048,2048,3072,3072,4096,16384],"padm":32768,"C":[3.9805,3.9674],"dA":[4.0403,3.9136],"dB":[4.0751,4.3043],"dB_core":[4.0745,4.2609],"backward":[8.1174,8.2169]},
+    {"name":"heavy_last","m":32768,"k":4096,"n":4096,"sizes":[1024,1024,2048,2048,3072,3072,4096,16384],"padm":32768,"C":[7.9315,7.7873],"dA":[7.9387,7.7862],"dB":[8.069,8.086],"dB_core":[8.0711,8.0049],"backward":[16.0173,15.8677]},
+    {"name":"empty","m":4096,"k":2048,"n":2048,"sizes":[2048,0,512,384,384,384,384,0],"padm":4096,"C":[0.2898,0.3042],"dA":[0.2894,0.286],"dB":[0.2945,0.3182],"dB_core":[0.2944,0.2957],"backward":[0.5802,0.6018]},
+    {"name":"empty","m":4096,"k":2048,"n":4096,"sizes":[2048,0,512,384,384,384,384,0],"padm":4096,"C":[0.5528,0.526],"dA":[0.5454,0.5606],"dB":[0.5646,0.592],"dB_core":[0.5643,0.5505],"backward":[1.1073,1.1504]},
+    {"name":"empty","m":4096,"k":4096,"n":2048,"sizes":[2048,0,512,384,384,384,384,0],"padm":4096,"C":[0.5464,0.596],"dA":[0.5528,0.5257],"dB":[0.5619,0.5923],"dB_core":[0.5621,0.5499],"backward":[1.1126,1.1155]},
+    {"name":"empty","m":4096,"k":4096,"n":4096,"sizes":[2048,0,512,384,384,384,384,0],"padm":4096,"C":[1.0648,1.0378],"dA":[1.0643,1.0376],"dB":[1.1024,1.1192],"dB_core":[1.1021,1.0384],"backward":[2.1676,2.1549]},
+    {"name":"empty","m":16384,"k":2048,"n":2048,"sizes":[8192,0,2048,1536,1536,1536,1536,0],"padm":16384,"C":[1.0518,1.0419],"dA":[1.0516,1.0419],"dB":[1.0214,1.1539],"dB_core":[1.0215,1.132],"backward":[2.0732,2.1931]},
+    {"name":"empty","m":16384,"k":2048,"n":4096,"sizes":[8192,0,2048,1536,1536,1536,1536,0],"padm":16384,"C":[2.0458,2.0003],"dA":[2.0375,2.064],"dB":[2.016,2.1672],"dB_core":[2.0164,2.1258],"backward":[4.061,4.2291]},
+    {"name":"empty","m":16384,"k":4096,"n":2048,"sizes":[8192,0,2048,1536,1536,1536,1536,0],"padm":16384,"C":[2.0379,2.0639],"dA":[2.0459,2.0002],"dB":[2.0159,2.1679],"dB_core":[2.0159,2.1254],"backward":[4.0628,4.1653]},
+    {"name":"empty","m":16384,"k":4096,"n":4096,"sizes":[8192,0,2048,1536,1536,1536,1536,0],"padm":16384,"C":[3.9844,3.9714],"dA":[3.9863,3.9714],"dB":[4.008,4.1051],"dB_core":[4.0081,4.0239],"backward":[8.001,8.0741]},
+    {"name":"empty","m":32768,"k":2048,"n":2048,"sizes":[16384,0,4096,3072,3072,3072,3072,0],"padm":32768,"C":[2.048,1.9997],"dA":[2.0471,2.0006],"dB":[1.9909,2.2686],"dB_core":[1.991,2.2473],"backward":[4.0375,4.266]},
+    {"name":"empty","m":32768,"k":2048,"n":4096,"sizes":[16384,0,4096,3072,3072,3072,3072,0],"padm":32768,"C":[4.0404,3.9154],"dA":[3.9823,3.9712],"dB":[3.9542,4.2666],"dB_core":[3.9562,4.2258],"backward":[7.9402,8.2359]},
+    {"name":"empty","m":32768,"k":4096,"n":2048,"sizes":[16384,0,4096,3072,3072,3072,3072,0],"padm":32768,"C":[3.9805,3.9709],"dA":[4.0406,3.9151],"dB":[3.9553,4.2676],"dB_core":[3.9554,4.2251],"backward":[8.0099,8.1814]},
+    {"name":"empty","m":32768,"k":4096,"n":4096,"sizes":[16384,0,4096,3072,3072,3072,3072,0],"padm":32768,"C":[7.945,7.789],"dA":[7.9554,7.7891],"dB":[7.9321,8.0895],"dB_core":[7.8619,7.9963],"backward":[15.8228,15.8586]},
+    {"name":"ragged","m":4096,"k":2048,"n":2048,"sizes":[1007,273,629,395,483,157,763,389],"padm":4608,"C":[0.2975,0.3037],"dA":[0.2973,0.3039],"dB":[0.3073,0.3391],"dB_core":[0.3069,0.3163],"backward":[0.5998,0.6427]},
+    {"name":"ragged","m":4096,"k":2048,"n":4096,"sizes":[1007,273,629,395,483,157,763,389],"padm":4608,"C":[0.6307,0.5989],"dA":[0.5526,0.5957],"dB":[0.5958,0.6394],"dB_core":[0.5952,0.5975],"backward":[1.146,1.2339]},
+    {"name":"ragged","m":4096,"k":4096,"n":2048,"sizes":[1007,273,629,395,483,157,763,389],"padm":4608,"C":[0.5535,0.5974],"dA":[0.6318,0.5988],"dB":[0.5923,0.6402],"dB_core":[0.5922,0.5977],"backward":[1.2207,1.2371]},
+    {"name":"ragged","m":4096,"k":4096,"n":4096,"sizes":[1007,273,629,395,483,157,763,389],"padm":4608,"C":[1.2139,1.1821],"dA":[1.2144,1.1828],"dB":[1.1648,1.2428],"dB_core":[1.1645,1.1639],"backward":[2.3801,2.4263]},
+    {"name":"ragged","m":16384,"k":2048,"n":2048,"sizes":[4079,1041,2549,1547,2019,541,3067,1541],"padm":16896,"C":[1.058,1.0412],"dA":[1.0574,1.0412],"dB":[1.0358,1.1317],"dB_core":[1.0356,1.1094],"backward":[2.0918,2.1706]},
+    {"name":"ragged","m":16384,"k":2048,"n":4096,"sizes":[4079,1041,2549,1547,2019,541,3067,1541],"padm":16896,"C":[2.0864,2.0684],"dA":[2.0466,2.0624],"dB":[2.0543,2.1563],"dB_core":[2.0542,2.1155],"backward":[4.0974,4.2174]},
+    {"name":"ragged","m":16384,"k":4096,"n":2048,"sizes":[4079,1041,2549,1547,2019,541,3067,1541],"padm":16896,"C":[2.0435,2.0634],"dA":[2.085,2.0698],"dB":[2.0563,2.1618],"dB_core":[2.0563,2.1155],"backward":[4.1448,4.2247]},
+    {"name":"ragged","m":16384,"k":4096,"n":4096,"sizes":[4079,1041,2549,1547,2019,541,3067,1541],"padm":16896,"C":[4.0605,4.1119],"dA":[4.0649,4.1121],"dB":[4.0895,4.2244],"dB_core":[4.0893,4.1438],"backward":[8.1583,8.3332]},
+    {"name":"ragged","m":32768,"k":2048,"n":2048,"sizes":[8175,2065,5109,3083,4067,1053,6139,3077],"padm":33280,"C":[2.0592,1.9999],"dA":[2.0573,2.0001],"dB":[2.0001,2.1901],"dB_core":[2.0009,2.168],"backward":[4.0588,4.1861]},
+    {"name":"ragged","m":32768,"k":2048,"n":4096,"sizes":[8175,2065,5109,3083,4067,1053,6139,3077],"padm":33280,"C":[4.0811,3.9923],"dA":[3.9916,3.9707],"dB":[3.9806,4.1805],"dB_core":[3.9814,4.1383],"backward":[7.9836,8.1499]},
+    {"name":"ragged","m":32768,"k":4096,"n":2048,"sizes":[8175,2065,5109,3083,4067,1053,6139,3077],"padm":33280,"C":[3.9937,3.9698],"dA":[4.0785,3.9907],"dB":[3.9881,4.1814],"dB_core":[3.9888,4.1394],"backward":[8.0742,8.1671]},
+    {"name":"ragged","m":32768,"k":4096,"n":4096,"sizes":[8175,2065,5109,3083,4067,1053,6139,3077],"padm":33280,"C":[7.9526,7.9303],"dA":[7.9606,7.9303],"dB":[7.9615,8.1994],"dB_core":[7.9488,8.1186],"backward":[15.9082,16.1296]}
+  ]</script>
+</div>
+<script>
+(() => {
+  const root = document.getElementById('h20-gg-1229')
+  const get = name => root.querySelector('#gg-' + name)
+  const data = JSON.parse(get('input').textContent)
+  const profiles = ['uniform','skewed','heavy','heavy_last','empty','ragged']
+  const labels = ['均分','最大 25%','首组 50%','末组 50%','空组','未对齐']
+  const ops = ['C','dA','dB','dB_core','backward']
+  const view = get('view'), unit = get('unit')
+  const baseline = data.filter(d => d.name === 'uniform')
+  const groups = Object.fromEntries(profiles.map(p => [p,data.filter(d=>d.name===p)]))
+  const gm = a => Math.exp(a.reduce((s,r) => s+Math.log(r),0)/a.length)
+  function show() {
+    const v = view.value, mode = unit.value, across = ops.includes(v)
+    const cols = across ? profiles : ops
+    const titles = across ? labels : ['Fwd','dA','dB','dB_core','backward']
+    const items = cols.map(() => [])
+    const delta = mode === 'mine' || mode === 'theirs'
+    const ratio = mode === 'ratio'
+    const markers = '<span class="gg-key"><i class="gg-dot" style="background:var(--green)"></i>优势 ≥5%</span><span class="gg-key"><i class="gg-dot" style="background:var(--orange)"></i>劣势 ≥5%</span>'
+    get('caption').innerHTML = mode === 'times' ? '<span>上行 my_gemm</span><span class="gg-other">下行 DeepGEMM</span><span>单位 ms，越小越快</span>' : '<span>' + (ratio?'越高越快 · 100% 为持平':'负值更快 · 0% 为均分基线') + '</span>' + markers
+    get('head').innerHTML = '<tr><th scope="col" class="text-nowrap">K → N</th>'+titles.map(t=>'<th scope="col" class="text-end text-nowrap">'+t+'</th>').join('')+'</tr>'
+    function cell(pair) {
+      const [a,b] = pair
+      const val = delta ? a/b-1 : b/a
+      const edge = delta ? -val : val-1
+      const tint = mode === 'times' ? '' : edge >= .05 ? ' gg-faster' : edge <= -.05 ? ' gg-slower' : ''
+      const display = mode === 'times'
+        ? '<div>'+a.toFixed(4)+'</div><div class="gg-other">'+b.toFixed(4)+'</div>'
+        : (delta && val>=.0005 ? '+' : '') + (Math.abs(val)<.0005 ? '0.0' : (val*100).toFixed(1))+'%'
+      return '<td class="text-end gg-cell'+tint+'">'+display+'</td>'
+    }
+    let body = ''
+    baseline.forEach((r,i) => {
+      if (!i || baseline[i-1].m !== r.m) {
+        const g = across ? r : groups[v][i]
+        const sizes = across ? '' : '<span class="gg-size">各组 token · '+g.sizes.join(' / ')+'</span>'
+        const extra = g.padm > g.m ? '<span class="gg-size">DeepGEMM · '+g.padm+' 行</span>' : ''
+        body += '<tr class="gg-group"><th colspan="'+(cols.length+1)+'"><span>M = '+r.m+'</span>'+sizes+extra+'</th></tr>'
+      }
+      body += '<tr><th scope="row" class="text-nowrap">'+r.k/1024+'K → '+r.n/1024+'K</th>'
+      cols.forEach((col,j) => {
+        const op = across ? v : col
+        const profile = across ? col : v
+        const times = groups[profile][i][op]
+        const side = mode === 'mine' ? 0 : 1
+        const pair = delta ? [times[side],r[op][side]] : times
+        items[j].push(pair)
+        body += cell(pair)
+      })
+      body += '</tr>'
+    })
+    get('body').innerHTML = body
+    get('foot').innerHTML = '<tr class="gg-summary"><th scope="row" class="text-nowrap">几何平均</th>'+items.map(a => cell([gm(a.map(d=>d[0])),gm(a.map(d=>d[1]))])).join('')+'</tr>'
+    get('note').textContent = across || v === 'ragged' ? '未对齐组按有效 token 对比。DeepGEMM 每组补齐到 128 的倍数，合计多算 512 行。' : '各组行数均为 128 的倍数，两个实现处理相同的有效行数。'
+  }
+  view.addEventListener('change', show)
+  unit.addEventListener('change', show)
+  show()
+})()
+</script>
+</body>
+</html>

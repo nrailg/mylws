@@ -71,6 +71,22 @@ def test_noncontiguous_weight() -> None:
         my_grouped_mm(x, w.mT, offs=offs)
 
 
+@pytest.mark.parametrize('width', [128, 2048])
+def test_misaligned_views(width: int) -> None:
+    """A、B 和 dC 都连续，但首地址比 16 字节对齐位置偏移一个 BF16。"""
+    data = torch.empty(3 * width * width + 1, device='cuda', dtype=torch.bfloat16)
+    a, b, dc = data[1:].view(3, width, width)
+    a.fill_(1).requires_grad_()
+    b = b.fill_(2).unsqueeze(0).requires_grad_()
+    dc.fill_(3)
+    offs = torch.tensor([width], device='cuda', dtype=torch.int32)
+    c = my_grouped_mm(a, b, offs=offs)
+    da, db = torch.autograd.grad(c, (a, b), dc)
+    assert (c == 2 * width).all()
+    assert (da == 6 * width).all()
+    assert (db == 3 * width).all()
+
+
 def test_grid_y_limit() -> None:
     """单个 expert 的 M tile 数决定 grid.y。"""
     tokens = 65_535 * 128
@@ -80,3 +96,25 @@ def test_grid_y_limit() -> None:
     assert (my_grouped_mm(x[:tokens], b, offs=offs) == 8).all()
     with pytest.raises(RuntimeError, match=r'grid\.y must be <= 65535'):
         my_grouped_mm(x, b, offs=offs + 1)
+
+
+@pytest.mark.parametrize('large_group', [384, 4096])
+def test_grouped_mm_ragged_large_features(large_group: int) -> None:
+    """同时核对 group M 和 group K 的空组、完整 tile 和不对齐的尾块。"""
+    torch.manual_seed(123)
+    sizes = [0, 129, 0, 7, large_group, 63, 64, 0]
+    offs = torch.tensor(sizes, device='cuda').cumsum(0, dtype=torch.int32)
+    a = torch.randn(sum(sizes), 2048, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn(len(sizes), 2048, 4096, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+    c = my_grouped_mm(a, b, offs=offs)
+    dc = torch.randn_like(c)
+    da, db = torch.autograd.grad(c, (a, b), dc)
+
+    start = 0
+    for i, size in enumerate(sizes):
+        rows = slice(start, start + size)
+        a_i, b_i, dc_i = a.detach()[rows], b.detach()[i], dc[rows]
+        torch.testing.assert_close(c[rows], a_i @ b_i, rtol=1 / 128, atol=5e-4)
+        torch.testing.assert_close(da[rows], dc_i @ b_i.T, rtol=1 / 128, atol=5e-4)
+        torch.testing.assert_close(db[i], a_i.T @ dc_i, rtol=1 / 128, atol=5e-4)
+        start += size
