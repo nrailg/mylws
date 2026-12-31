@@ -92,7 +92,7 @@ torchrun --standalone --nproc-per-node=2 examples/my_qwen3_moe/benchmark_ce.py -
 
 ### CE + FA3
 
-使用[本地 CE 实现](../../src/README.md#my_qwen3_moe)，无需 SGLang。
+使用[本地 CE 实现](../../src/README.md#my_qwen3_moe_cp_ceo)，无需 SGLang。
 `ce1` 一组，`ce2_wait` 等全部输入交换完成再顺序执行两组 FA3 和输出交换，
 `ce2` 按组在不同 stream 上执行。后两者分组、调用次数和通信量相同。
 启用 `--backward` 后计时覆盖 forward 和一阶 backward，使用 `deterministic=True`。
@@ -127,7 +127,7 @@ NCCL 对应为 544 和 1031 MiB。计入常驻区后两者的前反向峰值接�
 
 ### CE + TileLang
 
-[attn_cp_ceo_ulysses_tl](../../src/my_qwen3_moe/cp_ceo_tl.py) 只测 forward，每轮 20 次。
+[attn_cp_ceo_ulysses_tl](../../src/my_qwen3_moe_cp_ceo/cp_ceo_tl.py) 只测 forward，每轮 20 次。
 `tl_wait` 先等待全部输入交换完成，`tl` 在 CTA 中按需等待，二者调用同一个 attention kernel。
 Q/K/V 仍由 CE 搬运，SM 在 epilogue 直接写回 O。
 
