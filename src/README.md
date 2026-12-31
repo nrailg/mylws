@@ -20,17 +20,17 @@ PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp.py
 在 `deterministic=True` 下的输出及 `dQ/dK/dV` 与未分片 FA3 逐元素一致。
 SWA 只用于独立测试，模型仍沿用 checkpoint 的 attention 配置。
 
-### 独立 CE 实验
+## my_qwen3_moe_cp_ceo
 
-[attn_cp_ceo_ulysses](my_qwen3_moe/cp_ceo.py) 用 FA3 计算每组完整的 GQA heads。
-[CEExchange](my_qwen3_moe/ce_exchange.py) 在同机 GPU 间通过 symmetric memory 和
+[attn_cp_ceo_ulysses](my_qwen3_moe_cp_ceo/cp_ceo.py) 用 FA3 计算每组完整的 GQA heads。
+[CEExchange](my_qwen3_moe_cp_ceo/ce_exchange.py) 在同机 GPU 间通过 symmetric memory 和
 `cudaMemcpy2DAsync` 交换 head slice，`cuStreamWriteValue32` / `cuStreamWaitValue32` 通知对端。
 每轮先等对端允许复用 buffer，再按组发布输入到达和结果返回信号。不同轮次使用递增的 epoch。
 一阶 backward 交换 dO，调用 FA3 的 `_flash_attn_backward`，再把 dQ/dK/dV 按 token 发回。
 
 ```python
-from my_qwen3_moe.ce_exchange import CEExchange
-from my_qwen3_moe.cp_ceo import attn_cp_ceo_ulysses
+from my_qwen3_moe_cp_ceo.ce_exchange import CEExchange
+from my_qwen3_moe_cp_ceo.cp_ceo import attn_cp_ceo_ulysses
 
 with CEExchange(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=128) as exchange:
     out = attn_cp_ceo_ulysses(exchange, q, k, v, cu_seqlens, max_seqlen, deterministic=True)
@@ -54,7 +54,7 @@ with CEExchange(group, local_tokens=q.size(0), q_heads=32, kv_heads=4, head_dim=
 PYTHONPATH=src python -m pytest -q tests/my_qwen3_moe/test_cp_ceo.py
 ```
 
-[attn_cp_ceo_ulysses_tl](my_qwen3_moe/cp_ceo_tl.py) 复用相同的输入和通信区，另需 TileLang 0.1.12。
+[attn_cp_ceo_ulysses_tl](my_qwen3_moe_cp_ceo/cp_ceo_tl.py) 复用相同的输入和通信区，另需 TileLang 0.1.12。
 仅支持 forward。在 `torch.no_grad()` 下调用
 `attn_cp_ceo_ulysses_tl(exchange, q, k, v, cu_seqlens, max_seqlen)`。
 [单个 attention kernel](myfa/myfa_varlen_cp_ceo_ulysses.py) 中的 CTA 只在读取对端数据时等待对应的 IN，

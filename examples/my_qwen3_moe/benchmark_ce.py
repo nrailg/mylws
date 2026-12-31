@@ -169,8 +169,8 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
                 state.pipelined_attention, q, k, v, attend, groups=groups
             )
     else:
-        from my_qwen3_moe.ce_exchange import CEExchange
-        from my_qwen3_moe.cp_ceo import attn_cp_ceo_ulysses
+        from my_qwen3_moe_cp_ceo.ce_exchange import CEExchange
+        from my_qwen3_moe_cp_ceo.cp_ceo import attn_cp_ceo_ulysses
 
         if args.impl == 'tl':
             group_counts = [max(group_counts)]
@@ -208,7 +208,7 @@ def benchmark(args: argparse.Namespace, stack: ExitStack) -> None:
             print(f'CE workspace per exchange {exchange.workspace_bytes / 2**20:.2f} MiB')
 
         if args.impl == 'tl':
-            from my_qwen3_moe.cp_ceo_tl import attn_cp_ceo_ulysses_tl
+            from my_qwen3_moe_cp_ceo.cp_ceo_tl import attn_cp_ceo_ulysses_tl
 
             # 复用最大合法组数的 workspace，CP2 用两组，CP4 用一组。
             tl = partial(

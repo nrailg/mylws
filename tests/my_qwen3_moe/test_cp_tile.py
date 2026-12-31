@@ -9,9 +9,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from flash_attn_interface import flash_attn_varlen_func
 
-from my_qwen3_moe.ce_exchange import CEExchange
-from my_qwen3_moe.cp_ceo import attn_cp_ceo_ulysses
-from my_qwen3_moe.cp_ceo_tl import attn_cp_ceo_ulysses_tl
+from my_qwen3_moe_cp_ceo.ce_exchange import CEExchange
+from my_qwen3_moe_cp_ceo.cp_ceo import attn_cp_ceo_ulysses
+from my_qwen3_moe_cp_ceo.cp_ceo_tl import attn_cp_ceo_ulysses_tl
 
 
 @torch.no_grad()
